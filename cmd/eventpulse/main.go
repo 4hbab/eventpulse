@@ -33,49 +33,35 @@ func main() {
 		Level: cfg.LogLevel,
 	}))
 
-	// Setup connection
-	conn, err := broker.NewConnection(cfg.RabbitMQURL, broker.ConnectionConfig{
+	client := broker.NewClient(broker.ClientConfig{
+		URL:       cfg.RabbitMQURL,
 		Address:   cfg.BrokerAddress,
 		Name:      "eventpulse",
 		Heartbeat: cfg.RabbitMQHeartbeat,
+		Backoff:   broker.Backoff{Base: cfg.ReconnectBase, Max: cfg.ReconnectMax},
+		Topology:  broker.EventPulseTopology(),
 	}, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+
+	startCtx, cancelStart := context.WithTimeout(ctx, cfg.StartupTimeout)
+	err = client.WaitReady(startCtx)
+	cancelStart()
 	if err != nil {
-		// err never contains the URL: amqp091 dial errors report only host:port.
-		logger.Error("failed to connect", "error", err, "broker", cfg.BrokerAddress)
+		logger.Error("broker not ready before startup timeout", "timeout", cfg.StartupTimeout, "error", err)
+		cancel()
+		<-runDone
 		os.Exit(1)
 	}
-	defer conn.Close()
 
 	logger.Info("EventPulse started!")
 	logger.Info("Press Ctrl+C to exit")
 
-	// Setup topology
-	ch, _ := conn.Channel()
-	topo := broker.TopologyConfig{
-		Exchanges: []broker.ExchangeConfig{
-			{Name: "events.topic", Kind: "topic", Durable: true},
-		},
-		Queues: []broker.QueueConfig{
-			{Name: "test-queue", Durable: true, Args: nil},
-		},
-		Bindings: []broker.BindingConfig{
-			{QueueName: "test-queue", ExchangeName: "events.topic", RoutingKey: "event.#"},
-		},
-	}
-	if err := broker.SetupTopology(ch, topo, logger); err != nil {
-		logger.Error("topology setup failed", "error", err)
-		os.Exit(1)
-	}
-	ch.Close()
-
-	// Create publisher + generator
-	pub, _ := broker.NewPublisher(conn, logger)
-	defer pub.Close()
-
-	gen := simulation.NewGenerator(pub, "events.topic", event.AllTypes(), logger)
+	gen := simulation.NewGenerator(client, broker.EventsExchange, event.AllTypes(), logger)
 
 	// Run generator
-	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		gen.Start(ctx, cfg.GeneratorRate)
 	}()
@@ -95,6 +81,10 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	cancel()
 	logger.Info("shutting down...")
+	cancel()
+	if err := <-runDone; err != nil {
+		logger.Error("broker client stopped with error", "error", err)
+	}
+	logger.Info("broker client closed")
 }

@@ -8,13 +8,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/4hbab/eventpulse/internal/broker"
 	"github.com/4hbab/eventpulse/internal/event"
 	"github.com/rs/xid"
 )
 
+// Publisher is the narrow publishing dependency the generator needs.
+type Publisher interface {
+	Publish(ctx context.Context, exchange, routingKey string, payload any) error
+}
+
 type Generator struct {
-	publisher  *broker.Publisher
+	publisher  Publisher
 	exchange   string
 	eventTypes []event.EventType
 	logger     *slog.Logger
@@ -23,7 +27,7 @@ type Generator struct {
 	errors    atomic.Int64
 }
 
-func NewGenerator(pub *broker.Publisher, exchange string, types []event.EventType, logger *slog.Logger) *Generator {
+func NewGenerator(pub Publisher, exchange string, types []event.EventType, logger *slog.Logger) *Generator {
 	return &Generator{
 		publisher:  pub,
 		exchange:   exchange,
