@@ -1,4 +1,4 @@
-.PHONY: rabbit run test clean
+.PHONY: rabbit rabbit-down run test test-race lint tidy
 
 rabbit:
 	docker compose up -d
@@ -11,6 +11,13 @@ run:
 
 test:
 	go test ./... -v
+
+test-race:
+	go test -race ./...
+
+lint:
+	@test -z "$$(gofmt -l cmd internal)" || (gofmt -l cmd internal; echo "gofmt needed"; exit 1)
+	go vet ./...
 
 tidy:
 	go mod tidy
