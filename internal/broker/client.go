@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"sync"
@@ -67,8 +68,13 @@ type Client struct {
 	wg      sync.WaitGroup
 }
 
-// NewClient creates a client. Nothing connects until Run is called.
-func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
+// NewClient validates cfg and creates a client. Nothing connects until Run
+// is called. Configuration that could never work, such as an invalid
+// topology, is rejected here instead of failing on every reconnect.
+func NewClient(cfg ClientConfig, logger *slog.Logger) (*Client, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = defaultDialTimeout
 	}
@@ -89,7 +95,25 @@ func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
 		readyCh:     make(chan struct{}),
 		publishSlot: make(chan struct{}, 1),
 		done:        make(chan struct{}),
+	}, nil
+}
+
+func (cfg ClientConfig) validate() error {
+	var errs []error
+	if cfg.URL == "" {
+		errs = append(errs, errors.New("URL is required"))
 	}
+	if cfg.Backoff.Base <= 0 || cfg.Backoff.Max < cfg.Backoff.Base {
+		// A zero base would reconnect in a tight loop.
+		errs = append(errs, fmt.Errorf("backoff needs 0 < Base <= Max, got Base=%s Max=%s", cfg.Backoff.Base, cfg.Backoff.Max))
+	}
+	if err := cfg.Topology.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("broker client config: %w", err)
+	}
+	return nil
 }
 
 // Run keeps a ready session available until ctx is cancelled, rebuilding the

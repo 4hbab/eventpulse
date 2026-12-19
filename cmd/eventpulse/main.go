@@ -33,7 +33,7 @@ func main() {
 		Level: cfg.LogLevel,
 	}))
 
-	client := broker.NewClient(broker.ClientConfig{
+	client, err := broker.NewClient(broker.ClientConfig{
 		URL:            cfg.RabbitMQURL,
 		Address:        cfg.BrokerAddress,
 		Name:           "eventpulse",
@@ -42,6 +42,10 @@ func main() {
 		Backoff:        broker.Backoff{Base: cfg.ReconnectBase, Max: cfg.ReconnectMax},
 		Topology:       broker.EventPulseTopology(),
 	}, logger)
+	if err != nil {
+		logger.Error("startup aborted", "error", err)
+		os.Exit(1)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)

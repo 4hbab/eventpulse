@@ -1,10 +1,16 @@
-.PHONY: rabbit rabbit-down run test test-race test-integration lint tidy
+.PHONY: rabbit rabbit-down rabbit-reset run test test-race test-integration lint tidy
 
 rabbit:
 	docker compose up -d
 
 rabbit-down:
 	docker compose down
+
+# Development only: deletes the broker volume (all queues, messages, users),
+# e.g. after changing the properties of an existing queue or exchange.
+rabbit-reset:
+	docker compose down -v
+	docker compose up -d
 
 run:
 	go run ./cmd/eventpulse

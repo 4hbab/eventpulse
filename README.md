@@ -1,12 +1,12 @@
 # EventPulse
 
-EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the foundation of an event pipeline. Phase 0 is in progress: session recovery and explicit publish outcomes are done; topology validation and graceful shutdown are next.
+EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the foundation of an event pipeline. Phase 0 is in progress: session recovery, explicit publish outcomes, and topology validation are done; graceful shutdown and generator hardening are next.
 
 ## Features
 
 - **Session Recovery**: The connection, publisher channel, confirm mode, listeners, and topology are rebuilt together after a connection or channel failure, with capped exponential backoff and full jitter. Publishes fail fast with `ErrNotReady` while no session is ready; nothing is buffered.
 - **Confirmed, Routed Publishing**: Persistent JSON messages, each carrying the event's own ID as its AMQP `MessageId`, published as `mandatory` with publisher confirms and a bounded deadline. Every publish ends in exactly one outcome (see below).
-- **Declarative Topology**: Exchange, queue, and binding configuration in Go.
+- **Declarative, Validated Topology**: Exchanges, queues, and bindings are defined once in Go with every property explicit. They are validated before RabbitMQ is contacted (duplicate or reserved names, unknown kinds, bindings to undeclared entities, queue types, and the transient shared queues RabbitMQ 4 rejects), then declared on every new session before it becomes ready.
 - **Traffic Simulation**: Configurable tracking-event generation.
 - **Structured Logging**: Uses Go's standard `slog` for structured, leveled logging.
 - **Environment Configuration**: Easy configuration via `.env` files.
@@ -83,6 +83,7 @@ make run
 
 - `make rabbit`: Start RabbitMQ container.
 - `make rabbit-down`: Stop RabbitMQ container.
+- `make rabbit-reset`: Development only. Deletes the broker's data volume and restarts it. Use it after changing the properties of an existing queue or exchange, which RabbitMQ refuses to do in place (`PRECONDITION_FAILED`).
 - `make run`: Run the application.
 - `make test`: Run tests.
 - `make test-race`: Run tests with the race detector.

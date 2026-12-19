@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,7 @@ func integrationURL(t *testing.T) string {
 
 func integrationClient(t *testing.T) *Client {
 	t.Helper()
-	c := NewClient(ClientConfig{
+	c, err := NewClient(ClientConfig{
 		URL:     integrationURL(t),
 		Address: "integration",
 		Name:    "eventpulse-integration-test",
@@ -49,6 +50,9 @@ func integrationClient(t *testing.T) *Client {
 			Bindings: []BindingConfig{{QueueName: itQueue, ExchangeName: itExchange, RoutingKey: "event.#"}},
 		},
 	}, slog.New(slog.NewTextHandler(t.Output(), nil)))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -210,7 +214,7 @@ func TestIntegrationChannelFailureRebuildsSession(t *testing.T) {
 func TestIntegrationTopologyFailureNeverReady(t *testing.T) {
 	integrationClient(t) // declares it.events as a topic exchange
 
-	c := NewClient(ClientConfig{
+	c, err := NewClient(ClientConfig{
 		URL:     integrationURL(t),
 		Address: "integration",
 		Backoff: Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond},
@@ -218,6 +222,9 @@ func TestIntegrationTopologyFailureNeverReady(t *testing.T) {
 			Exchanges: []ExchangeConfig{{Name: itExchange, Kind: "fanout"}}, // PRECONDITION_FAILED
 		},
 	}, slog.New(slog.NewTextHandler(t.Output(), nil)))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -234,4 +241,41 @@ func TestIntegrationTopologyFailureNeverReady(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// Declaring the same topology twice is a no-op, and a property conflict
+// produces an error that explains what to do about it.
+func TestIntegrationTopologyRedeclareAndConflict(t *testing.T) {
+	topo := TopologyConfig{
+		Exchanges: []ExchangeConfig{{Name: "it.topo.ex", Kind: amqp.ExchangeDirect, Durable: true}},
+		Queues:    []QueueConfig{{Name: "it.topo.q", Durable: true, Args: amqp.Table{amqp.QueueTypeArg: "quorum"}}},
+		Bindings:  []BindingConfig{{QueueName: "it.topo.q", ExchangeName: "it.topo.ex", RoutingKey: "k"}},
+	}
+	logger := slog.New(slog.NewTextHandler(t.Output(), nil))
+	ch := rawChannel(t)
+	t.Cleanup(func() {
+		if err := TeardownTopology(rawChannel(t), topo, logger); err != nil {
+			t.Errorf("TeardownTopology: %v", err)
+		}
+	})
+
+	for i := range 2 {
+		if err := SetupTopology(ch, topo, logger); err != nil {
+			t.Fatalf("SetupTopology #%d: %v", i+1, err)
+		}
+	}
+
+	conflict := topo
+	conflict.Queues = []QueueConfig{{Name: "it.topo.q", Durable: true}} // classic, not quorum
+	err := SetupTopology(ch, conflict, logger)
+	if err == nil {
+		t.Fatal("conflicting redeclaration succeeded")
+	}
+	var amqpErr *amqp.Error
+	if !errors.As(err, &amqpErr) || amqpErr.Code != amqp.PreconditionFailed {
+		t.Fatalf("error = %v, want PRECONDITION_FAILED", err)
+	}
+	if !strings.Contains(err.Error(), "different properties") {
+		t.Fatalf("error lacks the explanation: %v", err)
+	}
 }

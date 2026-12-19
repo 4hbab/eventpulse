@@ -12,12 +12,19 @@ import (
 
 func testClient(t *testing.T, url string) *Client {
 	t.Helper()
-	return NewClient(ClientConfig{
+	if url == "" {
+		url = "amqp://guest:guest@127.0.0.1:1/" // never dialed by these tests
+	}
+	c, err := NewClient(ClientConfig{
 		URL:         url,
 		Address:     "test",
 		DialTimeout: time.Second,
 		Backoff:     Backoff{Base: time.Hour, Max: time.Hour},
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return c
 }
 
 // closedPortURL returns an AMQP URL whose port refuses connections.
