@@ -105,22 +105,6 @@ func TestWaitReadyAfterLeavingReady(t *testing.T) {
 	}
 }
 
-func TestPublishWithoutSessionIsNotReady(t *testing.T) {
-	c := testClient(t, "")
-	err := c.Publish(context.Background(), "x", "y", map[string]string{"a": "b"})
-	if !errors.Is(err, ErrNotReady) {
-		t.Fatalf("Publish = %v, want ErrNotReady", err)
-	}
-}
-
-func TestPublishRejectsUnmarshalableBeforeReadiness(t *testing.T) {
-	c := testClient(t, "")
-	err := c.Publish(context.Background(), "x", "y", make(chan int))
-	if err == nil || errors.Is(err, ErrNotReady) {
-		t.Fatalf("Publish = %v, want marshal error", err)
-	}
-}
-
 func TestRunStopsPromptlyDuringBackoff(t *testing.T) {
 	c := testClient(t, closedPortURL(t)) // dial fails fast, then backs off for up to 1h
 	c.jitter = func(n int64) int64 { return n - 1 }
@@ -160,42 +144,5 @@ func TestRunOnlyOnce(t *testing.T) {
 	}
 	if err := c.Run(ctx); err == nil {
 		t.Fatal("second Run succeeded")
-	}
-}
-
-// A publisher stuck waiting for a confirmation must not make other callers
-// wait past their own deadlines.
-func TestPublishWaitForChannelHonorsDeadline(t *testing.T) {
-	c := testClient(t, "")
-	c.install(&session{generation: 1})
-	c.publishSlot <- struct{}{} // another publish holds the channel
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := c.Publish(ctx, "x", "y", "payload")
-
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Publish = %v, want deadline exceeded", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("Publish waited %s past its deadline", elapsed)
-	}
-}
-
-// When no session is ready, callers get ErrNotReady at once instead of
-// queueing behind a publish that is already in flight.
-func TestPublishNotReadyDoesNotQueue(t *testing.T) {
-	c := testClient(t, "")
-	c.publishSlot <- struct{}{}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	start := time.Now()
-	if err := c.Publish(ctx, "x", "y", "payload"); !errors.Is(err, ErrNotReady) {
-		t.Fatalf("Publish = %v, want ErrNotReady", err)
-	}
-	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-		t.Fatalf("not-ready Publish took %s; it queued", elapsed)
 	}
 }

@@ -1,16 +1,30 @@
 # EventPulse
 
-EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the foundation of an event pipeline. Phase 0 is in progress: publisher session recovery is done; explicit publish outcomes and graceful shutdown are next.
+EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the foundation of an event pipeline. Phase 0 is in progress: session recovery and explicit publish outcomes are done; topology validation and graceful shutdown are next.
 
 ## Features
 
 - **Session Recovery**: The connection, publisher channel, confirm mode, listeners, and topology are rebuilt together after a connection or channel failure, with capped exponential backoff and full jitter. Publishes fail fast with `ErrNotReady` while no session is ready; nothing is buffered.
-- **Confirmed Publishing**: Persistent JSON messages published with RabbitMQ publisher confirms.
+- **Confirmed, Routed Publishing**: Persistent JSON messages, each carrying the event's own ID as its AMQP `MessageId`, published as `mandatory` with publisher confirms and a bounded deadline. Every publish ends in exactly one outcome (see below).
 - **Declarative Topology**: Exchange, queue, and binding configuration in Go.
 - **Traffic Simulation**: Configurable tracking-event generation.
 - **Structured Logging**: Uses Go's standard `slog` for structured, leveled logging.
 - **Environment Configuration**: Easy configuration via `.env` files.
 - **Docker Integration**: Includes a `docker-compose.yml` for quick RabbitMQ setup.
+
+## Publish guarantees
+
+`broker.Client.Publish` returns `nil` only when RabbitMQ has confirmed the message **and** routed it to at least one queue. That means RabbitMQ has taken responsibility for it. It does not mean a consumer has processed it. Every failure wraps exactly one outcome, which you can test with `errors.Is`:
+
+| Outcome | What is known | What the caller should do |
+|---|---|---|
+| `ErrInvalidMessage` | Not sent: missing ID, exchange or routing key, or the payload can't be encoded | Fix the input; don't retry it unchanged |
+| `ErrNotSent` (includes `ErrNotReady`, `ErrBlocked`) | Not sent: no ready session, the broker is blocking publishes, or the deadline passed first | Retry later with the same ID |
+| `ErrPublishNacked` | RabbitMQ rejected it | Retry by policy; alert if repeated |
+| `ErrPublishReturned` | Confirmed, but no queue matched the routing key | A topology defect: fix the configuration |
+| `ErrPublishUncertain` | Sent, but the answer was lost (timeout or disconnect) | It may or may not have been accepted; retry only with the same ID |
+
+Because an uncertain publish can be retried, a message can be delivered more than once. Consumers will deduplicate by `MessageId`, which is the reason the ID must stay the same across retries. EventPulse does not buffer events while the broker is unavailable and does not claim exactly-once delivery.
 
 ## Prerequisites
 
@@ -47,7 +61,7 @@ Optional settings, shown with their defaults. Invalid values stop startup with a
 | `RECONNECT_BASE` | `500ms` | Must not exceed `RECONNECT_MAX` |
 | `RECONNECT_MAX` | `30s` | |
 
-Durations use Go syntax (`500ms`, `5s`, `1m`). `STARTUP_TIMEOUT` bounds how long startup waits for the first ready session. `PUBLISH_TIMEOUT` and `SHUTDOWN_TIMEOUT` are validated now and take effect later in Phase 0.
+Durations use Go syntax (`500ms`, `5s`, `1m`). `STARTUP_TIMEOUT` bounds how long startup waits for the first ready session. `PUBLISH_TIMEOUT` bounds every publish, including the wait for the broker's confirmation. `SHUTDOWN_TIMEOUT` is validated now and takes effect later in Phase 0.
 
 ### 3. Start RabbitMQ
 

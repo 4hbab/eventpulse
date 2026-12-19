@@ -8,13 +8,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/4hbab/eventpulse/internal/broker"
 	"github.com/4hbab/eventpulse/internal/event"
 	"github.com/rs/xid"
 )
 
 // Publisher is the narrow publishing dependency the generator needs.
 type Publisher interface {
-	Publish(ctx context.Context, exchange, routingKey string, payload any) error
+	Publish(ctx context.Context, m broker.Message) error
 }
 
 type Generator struct {
@@ -71,11 +72,20 @@ func (g *Generator) publishOne(ctx context.Context) error {
 		UserID:    fmt.Sprintf("user-%d", rand.Intn(1000)),
 		SessionID: fmt.Sprintf("sess-%d", rand.Intn(100)),
 		Page:      randomPage(),
-		Timestamp: time.Now(),
+		Timestamp: time.Now().UTC(),
 		Metadata:  randomMetadata(eventType),
 	}
 
-	return g.publisher.Publish(ctx, g.exchange, string(eventType), evt)
+	// The event's own ID is the message ID, so a retry of this event would
+	// carry the same identity.
+	return g.publisher.Publish(ctx, broker.Message{
+		Exchange:   g.exchange,
+		RoutingKey: string(eventType),
+		ID:         evt.ID,
+		Type:       string(eventType),
+		Schema:     event.Schema,
+		Payload:    evt,
+	})
 }
 
 func (g *Generator) Stats() (published, errors int64) {

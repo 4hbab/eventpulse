@@ -26,6 +26,9 @@ type ClientConfig struct {
 	CloseTimeout time.Duration
 
 	Backoff Backoff
+	// PublishTimeout bounds each Publish, including waiting for the
+	// publisher channel and the confirmation. Defaults to 5s.
+	PublishTimeout time.Duration
 	// StableAfter is how long a session must stay up before the backoff
 	// starts over. Defaults to 30s.
 	StableAfter time.Duration
@@ -34,9 +37,10 @@ type ClientConfig struct {
 }
 
 const (
-	defaultDialTimeout  = 10 * time.Second
-	defaultCloseTimeout = 5 * time.Second
-	defaultStableAfter  = 30 * time.Second
+	defaultDialTimeout    = 10 * time.Second
+	defaultCloseTimeout   = 5 * time.Second
+	defaultStableAfter    = 30 * time.Second
+	defaultPublishTimeout = 5 * time.Second
 )
 
 // Client owns every connection-bound resource: the connection, the publisher
@@ -70,6 +74,9 @@ func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
 	}
 	if cfg.CloseTimeout <= 0 {
 		cfg.CloseTimeout = defaultCloseTimeout
+	}
+	if cfg.PublishTimeout <= 0 {
+		cfg.PublishTimeout = defaultPublishTimeout
 	}
 	if cfg.StableAfter <= 0 {
 		cfg.StableAfter = defaultStableAfter
@@ -198,8 +205,12 @@ func (c *Client) State() State {
 	return c.state
 }
 
-// Ready reports whether new publishes should be sent to this client.
-func (c *Client) Ready() bool { return c.State() == StateReady }
+// Ready reports whether new publishes should be sent to this client: a
+// session is ready and the broker is not blocking publishes.
+func (c *Client) Ready() bool {
+	_, err := c.publishableSession()
+	return err == nil
+}
 
 // Generation returns the generation of the most recently installed session.
 func (c *Client) Generation() uint64 {

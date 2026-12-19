@@ -34,12 +34,13 @@ func main() {
 	}))
 
 	client := broker.NewClient(broker.ClientConfig{
-		URL:       cfg.RabbitMQURL,
-		Address:   cfg.BrokerAddress,
-		Name:      "eventpulse",
-		Heartbeat: cfg.RabbitMQHeartbeat,
-		Backoff:   broker.Backoff{Base: cfg.ReconnectBase, Max: cfg.ReconnectMax},
-		Topology:  broker.EventPulseTopology(),
+		URL:            cfg.RabbitMQURL,
+		Address:        cfg.BrokerAddress,
+		Name:           "eventpulse",
+		Heartbeat:      cfg.RabbitMQHeartbeat,
+		PublishTimeout: cfg.PublishTimeout,
+		Backoff:        broker.Backoff{Base: cfg.ReconnectBase, Max: cfg.ReconnectMax},
+		Topology:       broker.EventPulseTopology(),
 	}, logger)
 
 	ctx, cancel := context.WithCancel(context.Background())
