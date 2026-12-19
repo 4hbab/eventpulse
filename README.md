@@ -1,6 +1,6 @@
 # EventPulse
 
-EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the foundation of an event pipeline. Phase 0 is in progress: session recovery, explicit publish outcomes, and topology validation are done; graceful shutdown and generator hardening are next.
+EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the foundation of an event pipeline. Phase 0 is in progress: session recovery, explicit publish outcomes, topology validation, and graceful shutdown are done; generator hardening is next.
 
 ## Features
 
@@ -61,7 +61,7 @@ Optional settings, shown with their defaults. Invalid values stop startup with a
 | `RECONNECT_BASE` | `500ms` | Must not exceed `RECONNECT_MAX` |
 | `RECONNECT_MAX` | `30s` | |
 
-Durations use Go syntax (`500ms`, `5s`, `1m`). `STARTUP_TIMEOUT` bounds how long startup waits for the first ready session. `PUBLISH_TIMEOUT` bounds every publish, including the wait for the broker's confirmation. `SHUTDOWN_TIMEOUT` is validated now and takes effect later in Phase 0.
+Durations use Go syntax (`500ms`, `5s`, `1m`). `STARTUP_TIMEOUT` bounds how long startup waits for the first ready session. `PUBLISH_TIMEOUT` bounds every publish, including the wait for the broker's confirmation. `SHUTDOWN_TIMEOUT` bounds the whole shutdown.
 
 ### 3. Start RabbitMQ
 
@@ -76,6 +76,10 @@ make rabbit
 ```bash
 make run
 ```
+
+### Stopping
+
+Press Ctrl+C or send `SIGTERM`. EventPulse stops generating new events, lets a publish already in flight finish (it is not cancelled, so it isn't turned into an uncertain outcome), closes the RabbitMQ connection, and waits for every goroutine it started, all within `SHUTDOWN_TIMEOUT`. It exits with status 0 after a clean shutdown and status 1 if shutdown overran its deadline or a component failed. A second Ctrl+C exits immediately.
 
 ## Development
 

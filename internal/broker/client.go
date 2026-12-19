@@ -129,8 +129,11 @@ func (c *Client) Run(ctx context.Context) error {
 		return errors.New("broker: Run called more than once")
 	}
 	defer close(c.done)
-	defer c.setState(StateClosed)
-	defer c.wg.Wait()
+	defer func() {
+		c.wg.Wait()
+		c.setState(StateClosed)
+		c.logger.Info("broker client closed", "state", StateClosed)
+	}()
 
 	failures := 0
 	for ctx.Err() == nil {

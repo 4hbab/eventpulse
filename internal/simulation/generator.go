@@ -53,7 +53,11 @@ func (g *Generator) Start(ctx context.Context, rate int) error {
 			g.logger.Info("generator stopped", "published", g.published.Load(), "errors", g.errors.Load())
 			return nil
 		case <-ticker.C:
-			if err := g.publishOne(ctx); err != nil {
+			// Cancellation stops new publishes (the select above) but must
+			// not abort one already in flight: that would turn a publish
+			// that is about to be confirmed into an uncertain one. The
+			// client bounds it with its publish timeout instead.
+			if err := g.publishOne(context.WithoutCancel(ctx)); err != nil {
 				g.errors.Add(1)
 				g.logger.Error("publish failed", "error", err)
 			} else {
