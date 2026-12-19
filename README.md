@@ -62,6 +62,8 @@ make run
 
 ## Engineering Guides
 
+- [Project Walkthrough](guides/project-walkthrough.md): every file and code path explained
+- [v1 Roadmap](guides/v1-roadmap.md): scope, architecture, and phase plan for v1
 - [Phase 0: Build an Honest Reliability Foundation](guides/phase-0-reliability-foundation.md)
 
 ## Project Structure
