@@ -3,49 +3,45 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
-	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/rs/xid"
 )
 
-type Publisher struct {
-	conn   *Connection
-	ch     *amqp.Channel
-	logger *slog.Logger
-	mu     sync.Mutex
-}
-
-func NewPublisher(conn *Connection, logger *slog.Logger) (*Publisher, error) {
-	ch, err := conn.Channel()
-	if err != nil {
-		return nil, fmt.Errorf("creating publisher channel: %w", err)
-	}
-
-	// Enable publisher confirms
-	if err := ch.Confirm(false); err != nil {
-		ch.Close()
-		return nil, fmt.Errorf("enabling confirms: %w", err)
-	}
-
-	return &Publisher{
-		conn:   conn,
-		ch:     ch,
-		logger: logger,
-	}, nil
-}
-
-func (p *Publisher) Publish(ctx context.Context, exchange, routingKey string, payload any) error {
+// Publish sends payload as persistent JSON on the current session and waits
+// for the broker's confirmation. It returns ErrNotReady, without sending, if
+// no session is ready.
+//
+// Publishes are serialized on one channel with one confirmation in flight.
+// That keeps confirm correlation simple at the cost of throughput (about one
+// publish per broker round trip).
+func (c *Client) Publish(ctx context.Context, exchange, routingKey string, payload any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshalling message: %w", err)
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// Fail fast without queueing behind other publishers.
+	if c.readySession() == nil {
+		return ErrNotReady
+	}
+
+	select {
+	case c.publishSlot <- struct{}{}:
+		defer func() { <-c.publishSlot }()
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the publisher channel: %w", ctx.Err())
+	}
+
+	// Snapshot the session. If it fails mid-publish, the channel closes and
+	// the pending confirmation resolves as not acked, so nothing hangs.
+	s := c.readySession()
+	if s == nil {
+		return ErrNotReady
+	}
 
 	msg := amqp.Publishing{
 		MessageId:    xid.New().String(),
@@ -55,23 +51,17 @@ func (p *Publisher) Publish(ctx context.Context, exchange, routingKey string, pa
 		Body:         body,
 	}
 
-	deferredConfirm, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, exchange, routingKey, false, false, msg)
+	confirm, err := s.ch.PublishWithDeferredConfirmWithContext(ctx, exchange, routingKey, false, false, msg)
 	if err != nil {
-		return fmt.Errorf("Publishing to %s/%s: %w", exchange, routingKey, err)
+		return fmt.Errorf("publishing to %s/%s: %w", exchange, routingKey, err)
 	}
 
-	if !deferredConfirm.Wait() {
-		return fmt.Errorf("publish not confirmed by broker")
+	acked, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return fmt.Errorf("waiting for confirm: %w", err)
 	}
-
-	return nil
-}
-
-func (p *Publisher) Close() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ch != nil {
-		return p.ch.Close()
+	if !acked {
+		return errors.New("publish not confirmed by broker")
 	}
 	return nil
 }

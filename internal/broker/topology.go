@@ -34,6 +34,25 @@ type BindingConfig struct {
 	RoutingKey   string
 }
 
+// EventsExchange is the exchange tracking events are published to.
+const EventsExchange = "events.topic"
+
+// EventPulseTopology is the single definition of EventPulse's broker
+// topology, declared by every session of every EventPulse process.
+func EventPulseTopology() TopologyConfig {
+	return TopologyConfig{
+		Exchanges: []ExchangeConfig{
+			{Name: EventsExchange, Kind: "topic", Durable: true},
+		},
+		Queues: []QueueConfig{
+			{Name: "test-queue", Durable: true},
+		},
+		Bindings: []BindingConfig{
+			{QueueName: "test-queue", ExchangeName: EventsExchange, RoutingKey: "event.#"},
+		},
+	}
+}
+
 func SetupTopology(
 	ch *amqp.Channel,
 	cfg TopologyConfig,

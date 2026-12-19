@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -9,72 +11,62 @@ import (
 	"time"
 
 	"github.com/4hbab/eventpulse/internal/broker"
+	"github.com/4hbab/eventpulse/internal/config"
 	"github.com/4hbab/eventpulse/internal/event"
 	"github.com/4hbab/eventpulse/internal/simulation"
 	"github.com/joho/godotenv"
 )
 
 func main() {
-	err := godotenv.Load()
-	if err != nil {
-		slog.Warn("No .env file found, falling back to system environment variables")
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Error("reading .env", "error", err)
+		os.Exit(1)
 	}
 
-	rabbitURL := os.Getenv("RABBITMQ_URL")
-	logLevelStr := os.Getenv("LOG_LEVEL")
-
-	var programLevel = slog.LevelInfo
-	if logLevelStr == "debug" {
-		programLevel = slog.LevelDebug
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		slog.Error("startup aborted", "error", err)
+		os.Exit(1)
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-		Level: programLevel,
+		Level: cfg.LogLevel,
 	}))
 
-	// Setup connection
-	conn, err := broker.NewConnection(rabbitURL, logger)
+	client := broker.NewClient(broker.ClientConfig{
+		URL:       cfg.RabbitMQURL,
+		Address:   cfg.BrokerAddress,
+		Name:      "eventpulse",
+		Heartbeat: cfg.RabbitMQHeartbeat,
+		Backoff:   broker.Backoff{Base: cfg.ReconnectBase, Max: cfg.ReconnectMax},
+		Topology:  broker.EventPulseTopology(),
+	}, logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+
+	startCtx, cancelStart := context.WithTimeout(ctx, cfg.StartupTimeout)
+	err = client.WaitReady(startCtx)
+	cancelStart()
 	if err != nil {
-		logger.Error("failed to connect", "error", err, "url", rabbitURL)
+		logger.Error("broker not ready before startup timeout", "timeout", cfg.StartupTimeout, "error", err)
+		cancel()
+		<-runDone
 		os.Exit(1)
 	}
-	defer conn.Close()
 
-	logger.Info("EventPulse started!", "port", os.Getenv("SERVER_PORT"))
+	logger.Info("EventPulse started!")
 	logger.Info("Press Ctrl+C to exit")
 
-	// Setup topology
-	ch, _ := conn.Channel()
-	topo := broker.TopologyConfig{
-		Exchanges: []broker.ExchangeConfig{
-			{Name: "events.topic", Kind: "topic", Durable: true},
-		},
-		Queues: []broker.QueueConfig{
-			{Name: "test-queue", Durable: true, Args: nil},
-		},
-		Bindings: []broker.BindingConfig{
-			{QueueName: "test-queue", ExchangeName: "events.topic", RoutingKey: "event.#"},
-		},
-	}
-	if err := broker.SetupTopology(ch, topo, logger); err != nil {
-		logger.Error("topology setup failed", "error", err)
-		os.Exit(1)
-	}
-	ch.Close()
-
-	// Create publisher + generator
-	pub, _ := broker.NewPublisher(conn, logger)
-	defer pub.Close()
-
-	gen := simulation.NewGenerator(pub, "events.topic", event.AllTypes(), logger)
+	gen := simulation.NewGenerator(client, broker.EventsExchange, event.AllTypes(), logger)
 
 	// Run generator
-	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		gen.Start(ctx, 5)
+		gen.Start(ctx, cfg.GeneratorRate)
 	}()
 
-	logger.Info("publishing 5 events/sec - check RabbitMQ UI")
+	logger.Info("publishing events - check RabbitMQ UI", "rate_per_sec", cfg.GeneratorRate)
 
 	// Print stats every 3 seconds
 	go func() {
@@ -89,6 +81,10 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	cancel()
 	logger.Info("shutting down...")
+	cancel()
+	if err := <-runDone; err != nil {
+		logger.Error("broker client stopped with error", "error", err)
+	}
+	logger.Info("broker client closed")
 }

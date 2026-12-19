@@ -1,4 +1,4 @@
-.PHONY: rabbit run test clean
+.PHONY: rabbit rabbit-down run test test-race test-integration lint tidy
 
 rabbit:
 	docker compose up -d
@@ -11,6 +11,18 @@ run:
 
 test:
 	go test ./... -v
+
+test-race:
+	go test -race ./...
+
+# Needs RabbitMQ running (make rabbit).
+test-integration:
+	EVENTPULSE_TEST_RABBITMQ_URL=$${EVENTPULSE_TEST_RABBITMQ_URL:-amqp://guest:guest@localhost:5672/} \
+		go test -race -tags integration -count=1 ./...
+
+lint:
+	@test -z "$$(gofmt -l cmd internal)" || (gofmt -l cmd internal; echo "gofmt needed"; exit 1)
+	go vet ./...
 
 tidy:
 	go mod tidy
