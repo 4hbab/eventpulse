@@ -24,8 +24,17 @@ func (c *Client) Publish(ctx context.Context, exchange, routingKey string, paylo
 		return fmt.Errorf("marshalling message: %w", err)
 	}
 
-	c.publishMu.Lock()
-	defer c.publishMu.Unlock()
+	// Fail fast without queueing behind other publishers.
+	if c.readySession() == nil {
+		return ErrNotReady
+	}
+
+	select {
+	case c.publishSlot <- struct{}{}:
+		defer func() { <-c.publishSlot }()
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the publisher channel: %w", ctx.Err())
+	}
 
 	// Snapshot the session. If it fails mid-publish, the channel closes and
 	// the pending confirmation resolves as not acked, so nothing hangs.

@@ -64,6 +64,23 @@ func TestIntegrationPublishConfirmed(t *testing.T) {
 	}
 }
 
+func TestIntegrationConcurrentPublishes(t *testing.T) {
+	c, _ := integrationClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const n = 50
+	errs := make(chan error, n)
+	for i := range n {
+		go func() { errs <- c.Publish(ctx, "it.events", "event.test", i) }()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+	}
+}
+
 // A channel-level exception (404 on a missing exchange) closes only the
 // publisher channel. The whole session must be invalidated and rebuilt.
 func TestIntegrationChannelFailureRebuildsSession(t *testing.T) {

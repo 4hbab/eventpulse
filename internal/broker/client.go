@@ -26,6 +26,9 @@ type ClientConfig struct {
 	CloseTimeout time.Duration
 
 	Backoff Backoff
+	// StableAfter is how long a session must stay up before the backoff
+	// starts over. Defaults to 30s.
+	StableAfter time.Duration
 	// Topology is declared on every new session before it becomes ready.
 	Topology TopologyConfig
 }
@@ -33,6 +36,7 @@ type ClientConfig struct {
 const (
 	defaultDialTimeout  = 10 * time.Second
 	defaultCloseTimeout = 5 * time.Second
+	defaultStableAfter  = 30 * time.Second
 )
 
 // Client owns every connection-bound resource: the connection, the publisher
@@ -50,8 +54,9 @@ type Client struct {
 	generation uint64        // generation of the last installed session
 	readyCh    chan struct{} // closed while state is Ready; replaced on leaving Ready
 
-	// publishMu serializes publishes on the single publisher channel.
-	publishMu sync.Mutex
+	// publishSlot (capacity 1) serializes publishes on the single publisher
+	// channel. Unlike a mutex, waiting for it respects the caller's context.
+	publishSlot chan struct{}
 
 	started atomic.Bool
 	done    chan struct{} // closed when Run returns
@@ -66,13 +71,17 @@ func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
 	if cfg.CloseTimeout <= 0 {
 		cfg.CloseTimeout = defaultCloseTimeout
 	}
+	if cfg.StableAfter <= 0 {
+		cfg.StableAfter = defaultStableAfter
+	}
 	return &Client{
-		cfg:     cfg,
-		logger:  logger.With("broker", cfg.Address),
-		jitter:  rand.Int64N,
-		state:   StateDisconnected,
-		readyCh: make(chan struct{}),
-		done:    make(chan struct{}),
+		cfg:         cfg,
+		logger:      logger.With("broker", cfg.Address),
+		jitter:      rand.Int64N,
+		state:       StateDisconnected,
+		readyCh:     make(chan struct{}),
+		publishSlot: make(chan struct{}, 1),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -81,8 +90,8 @@ func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
 // closes. It returns after the session is closed and every goroutine the
 // client started has stopped. Run may be called only once.
 //
-// Dialing and topology declaration are not context-aware in amqp091-go
-// v1.11, so cancellation during an attempt takes effect when the attempt
+// Dialing and topology declaration are not context-aware in amqp091-go,
+// so cancellation during an attempt takes effect when the attempt
 // ends, bounded by DialTimeout and the heartbeat.
 func (c *Client) Run(ctx context.Context) error {
 	if !c.started.CompareAndSwap(false, true) {
@@ -93,55 +102,60 @@ func (c *Client) Run(ctx context.Context) error {
 	defer c.wg.Wait()
 
 	failures := 0
-	for {
+	for ctx.Err() == nil {
+		uptime, err := c.runSession(ctx)
 		if ctx.Err() != nil {
-			c.setState(StateClosing)
-			return nil
+			break
 		}
-
-		gen := c.Generation() + 1
-		c.setState(StateConnecting)
-		s, err := c.openSession(gen)
-		if err != nil {
-			c.setState(StateDisconnected)
-			if !c.waitBeforeRetry(ctx, failures, gen, err) {
-				continue // cancelled: the loop head handles shutdown
-			}
-			failures++
-			continue
-		}
-
-		c.install(s)
-		c.logger.Info("broker session ready", "generation", gen, "state", StateReady)
-
-		err = c.waitForSessionEnd(ctx, s)
-		c.invalidate(s)
-		s.close(c.cfg.CloseTimeout)
-		if ctx.Err() != nil {
-			continue
-		}
-
 		// A session that stayed up for a while proves the broker is healthy,
-		// so start the backoff over. One that dies immediately (e.g. a
-		// topology conflict on a fresh connection) keeps backing off.
-		if time.Since(s.readyAt) >= c.cfg.Backoff.Max {
+		// so start the backoff over. One that dies on arrival (e.g. a
+		// topology conflict) keeps backing off.
+		if uptime >= c.cfg.StableAfter {
 			failures = 0
 		}
-		c.logger.Warn("broker session ended", "generation", gen, "state", StateDisconnected, "error", err)
-		if c.waitBeforeRetry(ctx, failures, gen+1, err) {
-			failures++
+		if !c.waitBeforeRetry(ctx, failures, err) {
+			break
 		}
+		failures++
 	}
+	c.setState(StateClosing)
+	return nil
+}
+
+// runSession opens one session, serves it until it ends or ctx is
+// cancelled, and closes it. It returns how long the session was ready (zero
+// if it never opened) and why it failed or ended.
+func (c *Client) runSession(ctx context.Context) (time.Duration, error) {
+	gen := c.Generation() + 1
+	c.setState(StateConnecting)
+	s, err := c.openSession(gen)
+	if err != nil {
+		c.setState(StateDisconnected)
+		return 0, err
+	}
+
+	c.install(s)
+	c.logger.Info("broker session ready", "generation", gen, "state", StateReady)
+
+	err = c.waitForSessionEnd(ctx, s)
+	if ctx.Err() != nil {
+		c.setState(StateClosing) // stop new publishes before closing
+	} else {
+		c.invalidate(s)
+		c.logger.Warn("broker session ended", "generation", gen, "state", StateDisconnected, "error", err)
+	}
+	s.close(c.cfg.CloseTimeout)
+	return time.Since(s.readyAt), err
 }
 
 // waitBeforeRetry logs one structured event per attempt and sleeps. It
 // reports false if ctx was cancelled during the wait.
-func (c *Client) waitBeforeRetry(ctx context.Context, failures int, gen uint64, cause error) bool {
+func (c *Client) waitBeforeRetry(ctx context.Context, failures int, cause error) bool {
 	delay := c.cfg.Backoff.Delay(failures, c.jitter)
 	c.logger.Warn("reconnect_attempt",
 		"attempt", failures+1,
 		"delay", delay.Round(time.Millisecond),
-		"generation", gen,
+		"generation", c.Generation()+1,
 		"error", cause,
 	)
 	return sleep(ctx, delay)

@@ -4,8 +4,10 @@ services:
     container_name: eventpulse-rabbit
     restart: unless-stopped
     ports:
-      - "5672:5672"     # AMQP protocol port (your Go app connects here)
-      - "15672:15672"   # Management UI (browser dashboard)
+      # Bound to loopback: this image lets guest/guest log in from any host,
+      # so publishing on all interfaces would expose the broker to the LAN.
+      - "127.0.0.1:5672:5672"     # AMQP protocol port (your Go app connects here)
+      - "127.0.0.1:15672:15672"   # Management UI (browser dashboard)
     environment:
       RABBITMQ_DEFAULT_USER: guest
       RABBITMQ_DEFAULT_PASS: guest

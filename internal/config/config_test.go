@@ -67,6 +67,8 @@ func TestLoadRejects(t *testing.T) {
 		{"unparseable duration", map[string]string{EnvPublishTimeout: "5"}, "PUBLISH_TIMEOUT"},
 		{"zero duration", map[string]string{EnvStartupTimeout: "0s"}, "STARTUP_TIMEOUT must be positive"},
 		{"negative duration", map[string]string{EnvRabbitMQHeartbeat: "-1s"}, "RABBITMQ_HEARTBEAT must be positive"},
+		{"sub-second heartbeat", map[string]string{EnvRabbitMQHeartbeat: "500ms"}, "whole number of seconds"},
+		{"fractional heartbeat", map[string]string{EnvRabbitMQHeartbeat: "1500ms"}, "whole number of seconds"},
 		{"base above max", map[string]string{EnvReconnectBase: "1m", EnvReconnectMax: "1s"}, "must not exceed"},
 		{"shutdown below publish", map[string]string{EnvShutdownTimeout: "1s", EnvPublishTimeout: "5s"}, "SHUTDOWN_TIMEOUT"},
 		{"rate not int", map[string]string{EnvGeneratorRate: "fast"}, "not an integer"},

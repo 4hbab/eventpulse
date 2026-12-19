@@ -109,6 +109,12 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("%s (%s) must not exceed %s (%s)",
 				EnvReconnectBase, cfg.ReconnectBase, EnvReconnectMax, cfg.ReconnectMax))
 		}
+		// AMQP negotiates heartbeats in whole seconds, and amqp091-go treats
+		// anything that truncates to 0 as "use the server's value" (60s).
+		if cfg.RabbitMQHeartbeat < time.Second || cfg.RabbitMQHeartbeat%time.Second != 0 {
+			errs = append(errs, fmt.Errorf("%s must be a whole number of seconds of at least 1s, got %s",
+				EnvRabbitMQHeartbeat, cfg.RabbitMQHeartbeat))
+		}
 		if cfg.ShutdownTimeout < cfg.PublishTimeout {
 			errs = append(errs, fmt.Errorf("%s (%s) must be at least %s (%s) so in-flight publishes can finish",
 				EnvShutdownTimeout, cfg.ShutdownTimeout, EnvPublishTimeout, cfg.PublishTimeout))

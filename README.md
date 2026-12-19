@@ -40,7 +40,7 @@ Optional settings, shown with their defaults. Invalid values stop startup with a
 |---|---|---|
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 | `GENERATOR_RATE` | `5` | Simulated events per second |
-| `RABBITMQ_HEARTBEAT` | `10s` | AMQP heartbeat interval |
+| `RABBITMQ_HEARTBEAT` | `10s` | AMQP heartbeat interval; whole seconds, at least `1s` |
 | `PUBLISH_TIMEOUT` | `5s` | Deadline for one publish and its confirm |
 | `SHUTDOWN_TIMEOUT` | `15s` | Must be at least `PUBLISH_TIMEOUT` |
 | `STARTUP_TIMEOUT` | `30s` | |

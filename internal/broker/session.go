@@ -31,7 +31,7 @@ type session struct {
 // openSession builds a complete session or nothing. On any failure every
 // resource created so far is closed and the caller gets an error.
 func (c *Client) openSession(gen uint64) (_ *session, err error) {
-	log := c.logger.With("generation", gen)
+	logger := c.logger.With("generation", gen)
 
 	props := amqp.NewConnectionProperties()
 	props.SetClientConnectionName(c.cfg.Name)
@@ -40,6 +40,9 @@ func (c *Client) openSession(gen uint64) (_ *session, err error) {
 		Properties: props,
 		Locale:     "en_US", // amqp.Dial sets this; DialConfig does not
 		Dial:       amqp.DefaultDial(c.cfg.DialTimeout),
+		// EventPulse owns recovery (see Client.Run). The library's own
+		// automatic recovery stays off: two recovery loops would fight.
+		Recovery: nil,
 	})
 	if err != nil {
 		// Dial errors name host:port only, never credentials.
@@ -53,7 +56,7 @@ func (c *Client) openSession(gen uint64) (_ *session, err error) {
 	}()
 
 	c.setState(StateInitializing)
-	log.Debug("broker connected, initializing session")
+	logger.Debug("broker connected, initializing session")
 
 	// Register close listeners first so nothing that happens during
 	// initialization can go unnoticed.
@@ -74,7 +77,7 @@ func (c *Client) openSession(gen uint64) (_ *session, err error) {
 	blocked := conn.NotifyBlocked(make(chan amqp.Blocking, 4))
 	c.wg.Go(func() {
 		for r := range returns {
-			log.Error("publish returned by broker",
+			logger.Error("publish returned by broker",
 				"message_id", r.MessageId,
 				"exchange", r.Exchange,
 				"routing_key", r.RoutingKey,
@@ -86,14 +89,14 @@ func (c *Client) openSession(gen uint64) (_ *session, err error) {
 	c.wg.Go(func() {
 		for b := range blocked {
 			if b.Active {
-				log.Warn("broker blocked publishing", "reason", b.Reason)
+				logger.Warn("broker blocked publishing", "reason", b.Reason)
 			} else {
-				log.Info("broker unblocked publishing")
+				logger.Info("broker unblocked publishing")
 			}
 		}
 	})
 
-	if err = SetupTopology(s.ch, c.cfg.Topology, log); err != nil {
+	if err = SetupTopology(s.ch, c.cfg.Topology, logger); err != nil {
 		return nil, fmt.Errorf("declare topology: %w", err)
 	}
 
