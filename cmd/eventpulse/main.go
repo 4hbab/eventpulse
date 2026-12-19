@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -9,38 +11,42 @@ import (
 	"time"
 
 	"github.com/4hbab/eventpulse/internal/broker"
+	"github.com/4hbab/eventpulse/internal/config"
 	"github.com/4hbab/eventpulse/internal/event"
 	"github.com/4hbab/eventpulse/internal/simulation"
 	"github.com/joho/godotenv"
 )
 
 func main() {
-	err := godotenv.Load()
-	if err != nil {
-		slog.Warn("No .env file found, falling back to system environment variables")
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Error("reading .env", "error", err)
+		os.Exit(1)
 	}
 
-	rabbitURL := os.Getenv("RABBITMQ_URL")
-	logLevelStr := os.Getenv("LOG_LEVEL")
-
-	var programLevel = slog.LevelInfo
-	if logLevelStr == "debug" {
-		programLevel = slog.LevelDebug
+	cfg, err := config.Load(os.Getenv)
+	if err != nil {
+		slog.Error("startup aborted", "error", err)
+		os.Exit(1)
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-		Level: programLevel,
+		Level: cfg.LogLevel,
 	}))
 
 	// Setup connection
-	conn, err := broker.NewConnection(rabbitURL, logger)
+	conn, err := broker.NewConnection(cfg.RabbitMQURL, broker.ConnectionConfig{
+		Address:   cfg.BrokerAddress,
+		Name:      "eventpulse",
+		Heartbeat: cfg.RabbitMQHeartbeat,
+	}, logger)
 	if err != nil {
-		logger.Error("failed to connect", "error", err, "url", rabbitURL)
+		// err never contains the URL: amqp091 dial errors report only host:port.
+		logger.Error("failed to connect", "error", err, "broker", cfg.BrokerAddress)
 		os.Exit(1)
 	}
 	defer conn.Close()
 
-	logger.Info("EventPulse started!", "port", os.Getenv("SERVER_PORT"))
+	logger.Info("EventPulse started!")
 	logger.Info("Press Ctrl+C to exit")
 
 	// Setup topology
@@ -71,10 +77,10 @@ func main() {
 	// Run generator
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		gen.Start(ctx, 5)
+		gen.Start(ctx, cfg.GeneratorRate)
 	}()
 
-	logger.Info("publishing 5 events/sec - check RabbitMQ UI")
+	logger.Info("publishing events - check RabbitMQ UI", "rate_per_sec", cfg.GeneratorRate)
 
 	// Print stats every 3 seconds
 	go func() {

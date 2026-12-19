@@ -28,13 +28,26 @@ cd eventpulse
 
 ### 2. Configuration
 
-Create a `.env` file in the root directory (or use environment variables):
+Create a `.env` file in the root directory (or use environment variables). Only `RABBITMQ_URL` is required; it has no default because it carries credentials, and it is never logged (logs show a redacted address).
 
 ```env
 RABBITMQ_URL=amqp://guest:guest@localhost:5672/
-LOG_LEVEL=info
-SERVER_PORT=8080
 ```
+
+Optional settings, shown with their defaults. Invalid values stop startup with an error that lists every problem.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+| `GENERATOR_RATE` | `5` | Simulated events per second |
+| `RABBITMQ_HEARTBEAT` | `10s` | AMQP heartbeat interval |
+| `PUBLISH_TIMEOUT` | `5s` | Deadline for one publish and its confirm |
+| `SHUTDOWN_TIMEOUT` | `15s` | Must be at least `PUBLISH_TIMEOUT` |
+| `STARTUP_TIMEOUT` | `30s` | |
+| `RECONNECT_BASE` | `500ms` | Must not exceed `RECONNECT_MAX` |
+| `RECONNECT_MAX` | `30s` | |
+
+Durations use Go syntax (`500ms`, `5s`, `1m`). `PUBLISH_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `STARTUP_TIMEOUT` and the reconnect settings are validated now and take effect as the rest of Phase 0 lands.
 
 ### 3. Start RabbitMQ
 
@@ -58,6 +71,8 @@ make run
 - `make rabbit-down`: Stop RabbitMQ container.
 - `make run`: Run the application.
 - `make test`: Run tests.
+- `make test-race`: Run tests with the race detector.
+- `make lint`: Check formatting and run `go vet`.
 - `make tidy`: Tidy go modules, format code, and run vet.
 
 ## Engineering Guides
@@ -69,5 +84,6 @@ make run
 ## Project Structure
 
 - `cmd/eventpulse`: Main entry point of the application.
+- `internal/config`: Environment loading, validation, and credential redaction.
 - `internal/broker`: RabbitMQ connection management and reconnection logic.
 - `guides`: Implementation and reliability guides.

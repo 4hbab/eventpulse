@@ -11,17 +11,28 @@ import (
 
 // AMQP wrapper for auto-reconnect capability
 type Connection struct {
-	url    string
+	url    string // contains credentials: never log it
+	cfg    ConnectionConfig
 	conn   *amqp.Connection
 	mu     sync.RWMutex // protects conn from concurrent access
 	logger *slog.Logger
 	closed chan struct{}
 }
 
-func NewConnection(url string, logger *slog.Logger) (*Connection, error) {
+// ConnectionConfig makes dial behavior explicit instead of relying on library defaults.
+type ConnectionConfig struct {
+	// Address is the broker address with credentials removed; used only for logs.
+	Address string
+	// Name is advertised to RabbitMQ and shown in the management UI.
+	Name      string
+	Heartbeat time.Duration
+}
+
+func NewConnection(url string, cfg ConnectionConfig, logger *slog.Logger) (*Connection, error) {
 	c := &Connection{
 		url:    url,
-		logger: logger,
+		cfg:    cfg,
+		logger: logger.With("broker", cfg.Address),
 		closed: make(chan struct{}),
 	}
 
@@ -35,7 +46,15 @@ func NewConnection(url string, logger *slog.Logger) (*Connection, error) {
 }
 
 func (c *Connection) connect() error {
-	conn, err := amqp.Dial(c.url)
+	props := amqp.NewConnectionProperties()
+	props.SetClientConnectionName(c.cfg.Name)
+
+	conn, err := amqp.DialConfig(c.url, amqp.Config{
+		Heartbeat:  c.cfg.Heartbeat,
+		Properties: props,
+		Locale:     "en_US", // amqp.Dial sets this; DialConfig does not
+
+	})
 	if err != nil {
 		return fmt.Errorf("Failed to dial RabbitMQ: %w", err)
 	}
@@ -44,7 +63,7 @@ func (c *Connection) connect() error {
 	c.conn = conn
 	c.mu.Unlock()
 
-	c.logger.Info("Connected to RabbitMQ", "url", c.url)
+	c.logger.Info("Connected to RabbitMQ")
 	return nil
 }
 
