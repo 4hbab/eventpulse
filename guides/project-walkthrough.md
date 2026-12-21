@@ -1,5 +1,7 @@
 # EventPulse: A Complete Walkthrough
 
+> **Outdated.** This walkthrough describes the code *before* Phase 0 (commit `c0d7247`). Phase 0 replaced `broker.Connection` and `broker.Publisher` with the session-based `broker.Client`, moved configuration into `internal/config`, and rewrote `main` and the generator. The concepts in sections 1–3 still apply; the file-by-file sections do not. See the [Phase 0 guide](phase-0-reliability-foundation.md) and the code itself until this is rewritten.
+
 This guide explains every file in EventPulse, what each block of code does, and *why* it behaves the way it does at runtime. Read it top to bottom the first time; afterwards, use it as a reference while you work through [Phase 0](phase-0-reliability-foundation.md).
 
 Line numbers refer to the code as of commit `c0d7247` on `main`.
