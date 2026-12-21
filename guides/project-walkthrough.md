@@ -1,10 +1,10 @@
 # EventPulse: A Complete Walkthrough
 
-> **Outdated.** This walkthrough describes the code *before* Phase 0 (commit `c0d7247`). Phase 0 replaced `broker.Connection` and `broker.Publisher` with the session-based `broker.Client`, moved configuration into `internal/config`, and rewrote `main` and the generator. The concepts in sections 1–3 still apply; the file-by-file sections do not. See the [Phase 0 guide](phase-0-reliability-foundation.md) and the code itself until this is rewritten.
+This guide explains every file in EventPulse, what each part of the code does, and *why* it behaves the way it does at runtime. Read it top to bottom the first time; afterwards, use it as a reference while you read the code.
 
-This guide explains every file in EventPulse, what each block of code does, and *why* it behaves the way it does at runtime. Read it top to bottom the first time; afterwards, use it as a reference while you work through [Phase 0](phase-0-reliability-foundation.md).
+The [Phase 0 guide](phase-0-reliability-foundation.md) explains why the design looks like this and how it was built; the [v1 roadmap](v1-roadmap.md) says what comes next. This guide explains what the code does now, and links to those two instead of repeating them.
 
-Line numbers refer to the code as of commit `c0d7247` on `main`.
+Line numbers refer to the code as of commit `5128b0d`. Functions are named wherever possible, because names survive edits and line numbers don't.
 
 ---
 
@@ -14,53 +14,56 @@ Line numbers refer to the code as of commit `c0d7247` on `main`.
 2. [Concepts you need first](#2-concepts-you-need-first)
 3. [Repository tour](#3-repository-tour)
 4. [Project and infrastructure files](#4-project-and-infrastructure-files)
-5. [`cmd/eventpulse/main.go`: the conductor](#5-cmdeventpulsemaingo-the-conductor)
-6. [`internal/broker/connection.go`: staying connected](#6-internalbrokerconnectiongo-staying-connected)
-7. [`internal/broker/topology.go`: declaring the plumbing](#7-internalbrokertopologygo-declaring-the-plumbing)
-8. [`internal/broker/publisher.go`: sending with confirmation](#8-internalbrokerpublishergo-sending-with-confirmation)
-9. [`internal/event/events.go`: the message shape](#9-internaleventeventsgo-the-message-shape)
-10. [`internal/simulation/generator.go`: fake traffic](#10-internalsimulationgeneratorgo-fake-traffic)
-11. [Trace 1: the life of a single event](#11-trace-1-the-life-of-a-single-event)
-12. [Trace 2: RabbitMQ restarts](#12-trace-2-rabbitmq-restarts)
-13. [Trace 3: pressing Ctrl+C](#13-trace-3-pressing-ctrlc)
-14. [Known issues, mapped to Phase 0](#14-known-issues-mapped-to-phase-0)
-15. [Exercises to check your understanding](#15-exercises-to-check-your-understanding)
+5. [`internal/config`: validated configuration](#5-internalconfig-validated-configuration)
+6. [`cmd/eventpulse/main.go`: the conductor](#6-cmdeventpulsemaingo-the-conductor)
+7. [`internal/broker`: the session-based client](#7-internalbroker-the-session-based-client)
+8. [`publisher.go` and `errors.go`: publishing with outcomes](#8-publishergo-and-errorsgo-publishing-with-outcomes)
+9. [`topology.go`: declaring the plumbing](#9-topologygo-declaring-the-plumbing)
+10. [`internal/event` and `internal/simulation`](#10-internalevent-and-internalsimulation)
+11. [Runtime traces](#11-runtime-traces)
+12. [How it is tested](#12-how-it-is-tested)
+13. [Current limitations and what comes next](#13-current-limitations-and-what-comes-next)
+14. [Exercises to check your understanding](#14-exercises-to-check-your-understanding)
 
 ---
 
 ## 1. The big picture
 
-EventPulse pretends to be a website that emits tracking events (page views, clicks, sign-ups, purchases) and publishes them to RabbitMQ. Nothing consumes the events yet. They pile up in a queue you can inspect in the RabbitMQ management UI.
+EventPulse pretends to be a website that emits tracking events (page views, clicks, sign-ups, purchases) and publishes them to RabbitMQ. Nothing consumes them yet; they pile up in a queue you can inspect in the management UI.
+
+The interesting part is the publisher. It keeps a working connection across broker restarts and network failures, and it tells the caller exactly what it knows about each publish.
 
 ```text
-┌──────────────────────────── EventPulse process ────────────────────────────┐
-│                                                                            │
-│  main.go                                                                   │
-│    │ builds everything, then waits for Ctrl+C                              │
-│    ▼                                                                       │
-│  Generator ──(every 200 ms)──► Publisher ──► amqp.Channel ──┐              │
-│  (simulation)    TrackingEvent   (broker)     (one, fixed)  │              │
-│                                                             │              │
-│  Connection ── owns ── amqp.Connection (TCP) ◄──────────────┘              │
-│  (broker)      reconnect goroutine watches it                              │
-└───────────────────────────────────┬────────────────────────────────────────┘
-                                    │ AMQP 0-9-1 over TCP :5672
-                                    ▼
-┌──────────────────────────── RabbitMQ (Docker) ─────────────────────────────┐
-│  exchange "events.topic" (topic) ──binding "event.#"──► queue "test-queue" │
-└────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────── EventPulse process ─────────────────────────────────┐
+│  main.go: run()  loads config, starts the broker client, waits until ready,         │
+│    │             starts two workers, waits for Ctrl+C, shuts down in order          │
+│    ▼                                                                                │
+│  Generator ──(every 1/rate s)──► Client.Publish ──► current session                 │
+│  (simulation)  broker.Message                         ├─ amqp.Connection (TCP)      │
+│    │                                                  ├─ amqp.Channel (confirms)    │
+│    ▼                                                  ├─ return + blocked listeners │
+│  Stats ◄── reportStats (every 3 s)                    └─ topology already declared  │
+│                                                                                     │
+│  Client.Run: builds a session, watches it, rebuilds it (generation 1, 2, 3 …)       │
+└────────────────────────────────────────┬────────────────────────────────────────────┘
+                                         │ AMQP 0-9-1 over TCP 127.0.0.1:5672
+                                         ▼
+┌────────────────────────────────── RabbitMQ (Docker) ────────────────────────────────┐
+│  exchange "events.topic" (topic) ──binding "event.#"──► queue "test-queue" (classic)│
+└─────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Package dependencies point in one direction only:
+Package dependencies point one way:
 
 ```text
-cmd/eventpulse ──► internal/broker
+cmd/eventpulse ──► internal/config
+       │      ──► internal/broker
        │      ──► internal/event
        │      ──► internal/simulation ──► internal/broker
        │                              ──► internal/event
 ```
 
-`internal/event` depends on nothing. `internal/broker` knows nothing about events; it publishes any value that can be turned into JSON. That separation is deliberate and worth keeping.
+`internal/broker` knows nothing about tracking events; it publishes a `broker.Message` whose payload is anything JSON can encode. `internal/simulation` sees the broker only through a one-method interface and the outcome errors, which is why its tests need no RabbitMQ.
 
 ---
 
@@ -70,31 +73,27 @@ cmd/eventpulse ──► internal/broker
 
 | Term | Meaning | Where it appears |
 |---|---|---|
-| **Connection** | One long-lived TCP connection between the app and the broker. Expensive to open. | `connection.go` |
-| **Channel** | A lightweight virtual connection *inside* a connection. Almost all work (declare, publish, consume) happens on a channel. **If the connection dies, all its channels die with it.** | `publisher.go`, `main.go` |
-| **Exchange** | Where publishers send messages. It never stores messages; it only decides where to route them. | `topology.go` |
-| **Queue** | Where messages are stored until a consumer takes them. | `topology.go` |
-| **Binding** | A rule that says "exchange X sends messages matching pattern P to queue Q". | `topology.go` |
-| **Routing key** | A string attached to each published message, such as `event.click`. The exchange compares it to binding patterns. | `events.go`, `generator.go` |
-| **Topic exchange** | Matches routing keys word by word (words are separated by `.`). `*` matches exactly one word; `#` matches zero or more. So `event.#` matches `event.click`, `event.purchase`, and even `event`. | `main.go:51` |
-| **Durable** | The exchange or queue definition survives a broker restart. | `topology.go` |
-| **Persistent message** | `DeliveryMode: 2`. The broker writes the message to disk, so it survives a restart *if it is in a durable queue*. | `publisher.go:54` |
-| **Publisher confirms** | A channel mode in which the broker replies `ack` (I've taken responsibility for this message) or `nack` (I couldn't) to every publish. Without it, a publish is "fire and hope". | `publisher.go:29` |
-| **Mandatory flag** | If set and the message matches no queue, the broker *returns* it to the publisher. If not set (as here), an unroutable message is **silently dropped, and the broker still acks it**. | `publisher.go:58` |
+| **Connection** | One long-lived TCP connection to the broker. Expensive to open. | `openSession` |
+| **Channel** | A lightweight virtual connection inside a connection, where declaring and publishing happen. **If the connection dies, its channels die too. A channel can also die alone** (a channel-level error), leaving the connection open. | `openSession` |
+| **Exchange / queue / binding** | Publishers send to an exchange; it routes to queues according to bindings. Only queues store messages. | `topology.go` |
+| **Routing key / topic exchange** | A string such as `event.click` on each message. A topic exchange matches it word by word: `*` is one word, `#` zero or more, so `event.#` matches every event type. | `EventPulseTopology` |
+| **Durable / persistent** | A durable exchange or queue survives a broker restart; a persistent message (`DeliveryMode: 2`) in a durable queue does too. | `topology.go`, `Publish` |
+| **Publisher confirms** | Channel mode in which the broker answers every publish with `ack` (I'm responsible for it now) or `nack`. | `openSession`, `Publish` |
+| **Mandatory flag** | If the message matches no queue, the broker sends it back as a **`basic.return`** and *then* acks it. Without the flag it is silently dropped and still acked. EventPulse always sets it. | `Publish` |
+| **`PRECONDITION_FAILED` (406)** | The answer to redeclaring an exchange or queue with *different* properties. It closes the channel. | `declareError` |
+| **`connection.blocked`** | The broker has stopped accepting publishes because of a memory or disk alarm, until `connection.unblocked`. | `openSession` |
 
 ### Go
 
 | Concept | One-line reminder | Where it appears |
 |---|---|---|
-| Goroutine | `go f()` runs `f` concurrently. | reconnect loop, generator, stats loop |
-| Channel (Go) | A typed pipe between goroutines. Don't confuse it with an AMQP channel. | `closed chan struct{}`, `notifyClose` |
-| `select` | Waits on several channel operations and runs whichever is ready first. | reconnect loop, generator loop |
-| Closing a Go channel | Every receiver unblocks at once. That makes it a cheap "broadcast stop" signal. Closing an already-closed channel **panics**. | `Connection.Close` |
-| `sync.Mutex` / `RWMutex` | Ensures only one goroutine touches shared data at a time. `RWMutex` lets many readers in, or one writer. | `Connection.mu`, `Publisher.mu` |
-| `sync/atomic` | Lock-free counters that are safe to update from many goroutines. | generator stats |
-| `context.Context` | Carries cancellation ("stop now") and deadlines through call chains. | generator, publisher |
-| `%w` in `fmt.Errorf` | Wraps an error so callers can inspect the original with `errors.Is` / `errors.As`. | everywhere |
-| `slog` | The standard library's structured logger: `logger.Info("msg", "key", value, ...)`. | everywhere |
+| Buffered channel as a semaphore | A `chan struct{}` of capacity 1: send to take the slot, receive to give it back. Unlike a mutex, you can wait for it in a `select` next to `ctx.Done()`. | `Client.publishSlot` |
+| Closing a Go channel | Unblocks every receiver at once: a broadcast. Closing twice panics. | `readyCh`, `done` |
+| `sync.Once` | Runs a function at most once. | `session.closeOnce` |
+| `sync.WaitGroup.Go` | Starts a goroutine and tracks it (Go 1.25+). | `Client.wg`, `workers` |
+| `sync/atomic` | Values safe to share between goroutines without a lock. | `session.blocked`, generator counters |
+| `context.WithoutCancel` | Keeps a context's values but drops its cancellation. | `run`, `Generator.Start` |
+| `%w`, `errors.Is`, `errors.Join` | Wrap errors so callers can test for them; join several into one so a validator reports everything at once. | `errors.go`, every validator |
 
 ---
 
@@ -102,24 +101,32 @@ cmd/eventpulse ──► internal/broker
 
 ```text
 eventpulse/
-├── cmd/eventpulse/main.go          # entry point: wiring + lifecycle
+├── cmd/eventpulse/
+│   ├── main.go                  # main → run → shutdown
+│   ├── main_test.go             # run() without a broker
+│   └── integration_test.go      # full lifecycle against RabbitMQ (build tag: integration)
 ├── internal/
+│   ├── config/config.go         # environment → validated Config; redacts the password
 │   ├── broker/
-│   │   ├── connection.go           # TCP connection + auto-reconnect
-│   │   ├── topology.go             # declare/delete exchanges, queues, bindings
-│   │   └── publisher.go            # publish JSON with confirms
-│   ├── event/events.go             # TrackingEvent type + routing keys
-│   └── simulation/generator.go     # produces random events at a fixed rate
-├── guides/                         # this guide + the Phase 0 plan
-├── docker-compose.yml              # local RabbitMQ
-├── Makefile                        # shortcuts
-├── go.mod / go.sum                 # module + dependency lock
-└── .gitignore                      # ignores .env and docs/
+│   │   ├── client.go            # Client: Run loop, readiness, install/invalidate
+│   │   ├── session.go           # one generation of connection + channel + listeners
+│   │   ├── state.go             # State enum
+│   │   ├── backoff.go           # capped exponential backoff, full jitter
+│   │   ├── publisher.go         # Message, Publish, classify
+│   │   ├── errors.go            # publish outcome tree, PublishError
+│   │   └── topology.go          # TopologyConfig, Validate, Setup/Teardown
+│   ├── event/events.go          # TrackingEvent, EventType (= routing key), Schema
+│   └── simulation/
+│       ├── generator.go         # Config, Generator
+│       └── stats.go             # Outcome, Stats
+├── guides/                      # this guide, Phase 0 guide, v1 roadmap
+├── .github/workflows/ci.yml     # lint, govulncheck, race tests, integration tests
+├── docker-compose.yml           # local RabbitMQ, pinned, loopback only
+├── Makefile
+└── go.mod / go.sum
 ```
 
-**Why `internal/`?** Go forbids code outside this module from importing anything under `internal/`. It signals "these are implementation details, not a public library".
-
-**Why `cmd/eventpulse/`?** The convention for executables. If you later add a consumer binary, it goes in `cmd/consumer/` and reuses the same `internal/` packages.
+`internal/` can't be imported from outside this module. `cmd/<name>/` is the convention for executables; the roadmap adds `cmd/processor` and `cmd/loadgen` and renames this one `cmd/api`.
 
 ---
 
@@ -128,586 +135,573 @@ eventpulse/
 ### `go.mod`
 
 ```go
-module github.com/4hbab/eventpulse   // import path prefix for every package here
-go 1.25.0                             // minimum Go version (language semantics)
+module github.com/4hbab/eventpulse
+go 1.27.0
+toolchain go1.27.5
 
 require (
-	github.com/joho/godotenv v1.5.1  // indirect   — loads .env into env vars
-	github.com/rabbitmq/amqp091-go v1.11.0 // indirect — the official AMQP client
-	github.com/rs/xid v1.6.0 // indirect           — short, sortable unique IDs
+	github.com/joho/godotenv v1.5.1        // loads .env into the environment
+	github.com/rabbitmq/amqp091-go v1.17.0 // the official AMQP 0-9-1 client
+	github.com/rs/xid v1.6.0               // short, sortable unique IDs (event IDs)
+	go.uber.org/goleak v1.3.0              // tests only: fails a test that leaks goroutines
 )
 ```
 
-All three are marked `// indirect`, but the code imports them directly. That's harmless but misleading. `make tidy` (`go mod tidy`) will remove the comments. `go.sum` records a cryptographic hash of every dependency so builds are reproducible and tamper-evident.
+The `toolchain` line makes an older `go` command download 1.27.5 automatically. The AMQP client went from v1.11 to v1.14 and then v1.17 for security fixes ([roadmap, decision 2](v1-roadmap.md#cross-phase-decisions)). Since v1.14 it offers automatic recovery; EventPulse leaves it off because it owns recovery itself (§7).
 
 ### `docker-compose.yml`
 
-| Line(s) | What it does |
-|---|---|
-| `image: rabbitmq:4-management` | RabbitMQ 4 plus the web management plugin. |
-| `container_name: eventpulse-rabbit` | Fixed name, so `docker stop eventpulse-rabbit` works (useful for Trace 2). |
-| `restart: unless-stopped` | Docker restarts it if it crashes, but not if you stopped it. |
-| `5672:5672` | The AMQP port the Go app dials. |
-| `15672:15672` | Management UI at <http://localhost:15672> (guest/guest). |
-| `RABBITMQ_DEFAULT_USER/PASS` | Creates the `guest` user. RabbitMQ only lets `guest` log in from localhost, so this is dev-only. |
-| `volumes: rabbitmq_data:/var/lib/rabbitmq` | A named volume that keeps durable queues and persistent messages across container restarts. |
-| `healthcheck` | Runs `rabbitmq-diagnostics ping` every 10 s; `docker ps` shows `healthy` once it's ready. |
+- `rabbitmq:4.4.2-management`, **pinned** to the version the tests and docs were verified against. CI uses the same image.
+- `container_name: eventpulse-rabbit`, so `docker stop eventpulse-rabbit` works; the restart test relies on it.
+- Ports `5672` (AMQP) and `15672` (UI at <http://localhost:15672>, guest/guest) are **bound to `127.0.0.1`**. This image lets `guest` log in from any host, so binding all interfaces would expose the broker to your network.
+- A named volume keeps durable queues and persistent messages across container restarts; a healthcheck runs `rabbitmq-diagnostics -q ping`.
 
 ### `Makefile`
 
-| Target | Command | Notes |
+| Target | Notes |
+|---|---|
+| `rabbit`, `rabbit-down` | Start / stop the broker. The volume survives `down`. |
+| `rabbit-reset` | Development only: `down -v` then `up -d`, deleting all broker data. Needed after changing an existing queue's or exchange's properties (§9). |
+| `run` | `go run ./cmd/eventpulse`. Needs `RABBITMQ_URL`. |
+| `test`, `test-race` | Unit tests; no broker needed. |
+| `test-integration` | `-race -tags integration -count=1 -p 1` against the Compose broker (§12). `-p 1` runs one package at a time so the container-restart test can't disturb another package. |
+| `lint`, `tidy` | `gofmt` check and `go vet`; `go mod tidy` + fmt + vet. |
+
+`.env` is git-ignored because it holds credentials. `godotenv.Load()` never overrides variables already set in the shell. The README lists [every setting and its default](../README.md#2-configuration).
+
+---
+
+## 5. `internal/config`: validated configuration
+
+All environment parsing lives in `config.Load(getenv)`. It returns a `Config` known to be valid, or one error listing **every** problem. Nothing else reads the environment. `getenv` is a parameter so tests can pass a map lookup instead of mutating the process environment.
+
+What `Load` checks:
+
+- **`RABBITMQ_URL`** is required (no default: it carries credentials) and must parse with `amqp.ParseURI`. The parse error is deliberately *not* wrapped, because it could echo the URL and its password into a log (`config.go:72-74`).
+- **`BrokerAddress`** is produced by `redact`: scheme, user, host, port and vhost, without the password. It is the only form of the address that is ever logged; the raw URL goes only to `amqp.DialConfig`.
+- **`LOG_LEVEL`**: `debug`, `info`, `warn`/`warning` or `error`, case-insensitive. A typo is an error.
+- **Durations** must parse and be positive. Then, cross-field rules (`config.go:107-122`):
+  - `RECONNECT_BASE ≤ RECONNECT_MAX`;
+  - `RABBITMQ_HEARTBEAT` is whole seconds, at least 1 s. AMQP negotiates heartbeats in seconds, and `amqp091-go` treats a value that truncates to 0 as "use the server's value" (60 s), which would silently weaken failure detection;
+  - `SHUTDOWN_TIMEOUT ≥ PUBLISH_TIMEOUT`, so the publish in flight at shutdown always has time to finish.
+- **`GENERATOR_RATE`** is between 1 and `int(time.Second)`, which keeps `time.Second / rate` above zero (`time.NewTicker` panics on zero).
+
+---
+
+## 6. `cmd/eventpulse/main.go`: the conductor
+
+### `main`
+
+```go
+if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) { ...exit 1 }
+ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+go func() { <-ctx.Done(); stop() }()   // a second Ctrl+C now terminates immediately
+if err := run(ctx, os.Getenv, os.Stdout); err != nil { ...exit 1 }
+```
+
+- A missing `.env` is fine; one that exists but can't be read is fatal.
+- After the first signal, `stop()` restores default signal handling, so a **second** Ctrl+C kills the process: the escape hatch if shutdown ever hangs.
+- **`os.Exit` skips deferred calls**, so everything needing cleanup lives in `run`. `main` exits only after `run` and its defers have finished.
+- `run(ctx, getenv, stdout)` takes its environment and output as parameters, so `main_test.go` can run the whole program in-process.
+
+### `run`
+
+1. `config.Load`; a `slog` text logger at the configured level.
+2. `broker.NewClient(...)` with the config, the connection name `"eventpulse"` and `broker.EventPulseTopology()`. It validates and connects to nothing yet.
+3. **The client gets its own context** (`main.go:80`):
+
+   ```go
+   brokerCtx, stopBroker := context.WithCancel(context.WithoutCancel(ctx))
+   go func() { brokerDone <- client.Run(brokerCtx) }()
+   ```
+
+   Ctrl+C does not stop the client directly. It must keep serving the in-flight publish after shutdown begins, so `shutdown` stops it last with `stopBroker`.
+4. From here, every return passes through a deferred function (`main.go:90-98`) that cancels `appCtx`, calls `shutdown`, and adds any error a worker reported.
+5. `client.WaitReady` with `STARTUP_TIMEOUT`. While the broker is down, the client retries in the background and startup just waits. Ctrl+C here logs `startup interrupted` and exits 0; a timeout returns an error and exits 1.
+6. Logs `EventPulse started; press Ctrl+C to stop`, builds the generator, and starts two workers with `workers.Go`: `gen.Start(appCtx)`, and `reportStats`. If the generator returns while `appCtx` is still live, that's a bug: it reports to `workerErr` and calls `stopApp()`, shutting the app down.
+7. Blocks on `<-appCtx.Done()`.
+
+### `shutdown`
+
+```go
+deadline := context.WithTimeout(context.WithoutCancel(ctx), timeout)   // one budget for everything
+wait for workers   — or on deadline: stopBroker(); return "timed out ... waiting for the generator"
+stopBroker()
+wait for brokerDone — or on deadline: return "timed out ... closing the broker connection"
+log "shutdown complete"
+```
+
+`ctx` is already cancelled when shutdown runs, hence `WithoutCancel`. One deadline covers both stages. The order is the point: **stop producing, let the in-flight publish finish, then close the broker** ([Trace F](#trace-f-graceful-shutdown)).
+
+### `reportStats`
+
+Every 3 s it logs the **per-interval** change in the generator's `Stats` as `publish stats (last interval)`: at `INFO` if everything was published, at `WARN` if anything failed, so an outage stands out. It exits on `ctx.Done()`.
+
+---
+
+## 7. `internal/broker`: the session-based client
+
+### The core idea: a session
+
+Everything bound to one TCP connection is one **session** (`session.go`):
+
+```go
+type session struct {
+	generation uint64             // 1, 2, 3 … one per installed session
+	conn       *amqp.Connection
+	ch         *amqp.Channel      // publisher channel, confirm mode
+	returns    chan amqp.Return   // basic.return listener
+	blocked    atomic.Bool        // true while the broker blocks publishing
+	connClosed chan *amqp.Error   // close listeners, capacity 1
+	chanClosed chan *amqp.Error
+	readyAt    time.Time
+	closeOnce  sync.Once
+}
+```
+
+A session is built completely or not at all, published to callers in one locked pointer swap, and discarded as a unit when the connection *or* the channel fails. Publishers never keep a channel; they ask for the current session on every publish. The old code's publisher held on to a dead channel forever after a reconnect; this structure makes that impossible. The [Phase 0 guide](phase-0-reliability-foundation.md#the-mental-model-a-recoverable-session) has the reasoning.
+
+### `state.go`: the lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Disconnected
+    Disconnected --> Connecting: runSession starts an attempt
+    Connecting --> Initializing: TCP + AMQP handshake done
+    Connecting --> Disconnected: dial fails
+    Initializing --> Disconnected: channel, confirm or topology fails
+    Initializing --> Ready: install(session)
+    Ready --> Disconnected: connection or channel closed (invalidate)
+    Ready --> Closing: Run's context cancelled
+    Disconnected --> Closing: cancelled during backoff
+    Closing --> Closed: session closed, goroutines stopped
+```
+
+`setStateLocked` (`client.go:287`) keeps two invariants on every transition: `readyCh` is closed exactly when entering `Ready` and replaced when leaving it, and `current` is `nil` in every state except `Ready`. "A session is visible" and "the state is Ready" can never disagree.
+
+### `NewClient`
+
+Validates the config and fills defaults (`DialTimeout` 10 s, `CloseTimeout` 5 s, `PublishTimeout` 5 s, `StableAfter` 30 s). It rejects an empty URL, a backoff with `Base <= 0` (a tight reconnect loop) or `Max < Base`, and an invalid topology. Failing here matters: otherwise those mistakes would fail on *every* reconnect attempt, forever. `jitter` defaults to `rand.Int64N`; tests replace it. The logger gets a `broker=<redacted address>` field once.
+
+### `Run`: the recovery loop
+
+```go
+failures := 0
+for ctx.Err() == nil {
+	uptime, err := c.runSession(ctx)
+	if ctx.Err() != nil { break }
+	if uptime >= c.cfg.StableAfter { failures = 0 }
+	if !c.waitBeforeRetry(ctx, failures, err) { break }
+	failures++
+}
+c.setState(StateClosing)
+// deferred: c.wg.Wait(); state → Closed; log "broker client closed"; close(c.done)
+```
+
+- **One session at a time.** `runSession` opens, serves, and closes one session and reports how long it was ready.
+- **Backoff resets only after stability.** A session that lasted `StableAfter` proves the broker is healthy, so the next failure starts from attempt 0. One that dies at once (say, a topology conflict) keeps backing off instead of hammering the broker. Even after a long-lived session, the client waits a random `[0, Base]` before reconnecting.
+- **`waitBeforeRetry`** logs one `reconnect_attempt` warning (attempt, delay, the generation it will try, the cause) and sleeps.
+- **By the time `Run` returns, the client owns nothing**: its goroutines have exited (`wg.Wait`) and the state is `Closed`. `Run` returns `nil` unless it was called twice.
+- Its doc comment states a limitation: `amqp091-go` dialing and topology declaration don't take a context, so a cancellation during an attempt waits for the attempt to end, bounded by `DialTimeout` and the heartbeat.
+
+### `runSession`, `install`, `invalidate`
+
+```go
+gen := c.Generation() + 1
+c.setState(StateConnecting)
+s, err := c.openSession(gen)
+if err != nil { c.setState(StateDisconnected); return 0, err }
+c.install(s)                       // → Ready; "broker session ready"
+err = c.waitForSessionEnd(ctx, s)  // ctx.Done, connClosed, or chanClosed
+if ctx.Err() != nil { c.setState(StateClosing) } else { c.invalidate(s); "broker session ended" }
+s.close(c.cfg.CloseTimeout)
+return time.Since(s.readyAt), err
+```
+
+- **Generations count installed sessions.** `c.generation` changes only in `install`, so failed attempts reuse the number: after generation 1 dies and three dials fail, the next ready session is generation 2.
+- **`install`** holds the lock only for the swap; all network I/O happened earlier in `openSession`.
+- **`invalidate(s)` clears `s` only if it is still current** (`client.go:271-279`), so a late notification from an old generation can never take down a newer one. Today only `runSession` calls it, for its own session; the check keeps the invariant true regardless (`TestStaleSessionCannotInvalidateCurrent`).
+- On cancellation, the state becomes `Closing` *before* the session is closed, so no new publish starts on it.
+
+### `openSession`
+
+Builds one session in this order:
+
+1. **Dial** with `amqp.DialConfig` (`session.go:48-56`): the heartbeat, the connection name (visible in the management UI), `Locale: "en_US"` (set by `amqp.Dial` but not `DialConfig`), the dial timeout, and **`Recovery: nil`**: two recovery loops would fight. Dial errors name only `host:port`.
+2. From here, a deferred function closes the connection if any later step fails, so a partial session never leaks.
+3. State → `Initializing`. Register the **connection close listener first**, so nothing during initialization goes unnoticed.
+4. Open the channel, register its close listener, `Confirm(false)`.
+5. `NotifyReturn` with a buffer of 16. The comment at `session.go:13-17` explains: with one publish in flight, at most one return is pending; the headroom only matters if that invariant breaks.
+6. `NotifyBlocked`, with a goroutine (tracked by `c.wg`) that stores each event in `s.blocked` and logs `broker blocked publishing` / `broker unblocked publishing`. The library closes that channel with the connection, so the goroutine ends with the session.
+7. `SetupTopology` on the same channel (§9).
+
+The close listeners have capacity 1: the library sends at most one error and then closes them, so an unread notification can never block its reader goroutine.
+
+`session.close` runs `conn.CloseDeadline(now + CloseTimeout)` inside `sync.Once`. Closing the connection closes the channel and all listeners. The `Once` makes double closes safe; the deadline keeps a hung broker from stalling shutdown.
+
+### `backoff.go`
+
+```text
+cap(attempt) = min(Max, Base · 2^attempt)
+delay        = uniform random in [0, cap(attempt)]          ("full jitter")
+defaults:      cap = 0.5s, 1s, 2s, 4s, 8s, 16s, 30s, 30s, …
+```
+
+`Cap` stops doubling once the next step would pass `Max`, so it never overflows. `Delay` takes the random function as a parameter so tests can pin it. **Why jitter?** When a shared broker restarts, every client loses it at the same instant; without jitter they would all retry in lockstep. `sleep(ctx, d)` returns early on cancellation, which is how `Run` stops promptly mid-backoff.
+
+### Readiness
+
+- `WaitReady(ctx)` returns `nil` once the state is `Ready`, `ErrClosed` once `Run` has ended, or the context's error. It waits on a snapshot of `readyCh`, which is safe because a fresh channel replaces it whenever the client leaves `Ready`.
+- `Ready()` is stricter: it is also `false` while the broker blocks publishing. It answers "should new publishes go here?" ([Phase 0, decision 4](phase-0-reliability-foundation.md#4-keep-readiness-stricter-than-liveness)).
+
+---
+
+## 8. `publisher.go` and `errors.go`: publishing with outcomes
+
+### `Message`
+
+```go
+type Message struct {
+	Exchange, RoutingKey string
+	ID      string  // becomes the AMQP MessageId; reuse it on every retry
+	Type    string  // AMQP type property, optional
+	Schema  string  // "schema" header, optional
+	Payload any     // encoded as JSON
+}
+```
+
+`validate` requires exchange, routing key and ID, and rejects any of those or `Type` longer than 255 bytes (the AMQP `shortstr` limit). **The ID belongs to the caller**: the publisher no longer invents one, so a retry carries the same `MessageId` and a consumer can deduplicate.
+
+### `Publish`, step by step
+
+1. **Validate and encode** (`publisher.go:69-75`). Failures are `ErrInvalidMessage`, before any lock, timer or network.
+2. **Bound it**: `context.WithTimeout(ctx, PublishTimeout)`. Every publish has a deadline, even if the caller's context has none; a sooner caller deadline wins.
+3. **Fail fast** if `publishableSession()` finds no ready session (`ErrNotReady`) or a blocked broker (`ErrBlocked`). This comes *before* queueing for the channel, so during an outage callers don't line up behind a stuck publish.
+4. **Take the publish slot** (`publisher.go:86-91`): a `select` between `publishSlot` and `ctx.Done()`. A caller stuck behind a slow publish gives up at its own deadline with `ErrNotSent`, because it never sent anything.
+5. **Snapshot the session again**; it may have changed while we waited.
+6. **`discardLateReturns`** (see below).
+7. **Build the message**: `MessageId` = `m.ID`, `Type`, `AppId` = connection name, UTC `Timestamp`, `application/json`, persistent, and a `schema` header if set.
+8. **Send with `mandatory=true`** (`publisher.go:119`) via `PublishWithDeferredConfirmWithContext`, which returns a handle for this message's confirmation.
+9. **`confirm.WaitContext(ctx)`**, not the unbounded `Wait()`. Then record whether the channel is closed and, only if the broker acked in time, `takeReturn()`.
+10. **`classify`** the observation into one outcome; on failure, wrap it in a `*PublishError` with message ID, exchange, routing key and generation.
+
+### How a return is matched to its publish
+
+A return and its ack are separate frames. How does `Publish` know a return belongs to *this* message? The comment at `publisher.go:127-138` gives the argument:
+
+1. For an unroutable mandatory message, RabbitMQ sends `basic.return` **before** `basic.ack`.
+2. `amqp091-go` processes both on the connection's single reader goroutine, in order, so the return is already in `s.returns` when the confirmation resolves. The comment records that this was verified for v1.14 through v1.17 and must be re-checked on every library upgrade.
+3. Only one publish is in flight (the slot), so any return present right after the confirmation belongs to this message.
+
+`Publish` takes that return whenever the confirmation arrived, even if it was a nack. `classify` gives the nack priority, but leaving the return in the buffer would make the next publish misreport it as a late return for an uncertain publish.
+
+The exception is a publish that gave up (uncertain) and was *later* returned: its return is still in the buffer when the next publish starts. `discardLateReturns` drains such returns before sending and logs each as `late return for an earlier uncertain publish: it was unroutable`, since it resolves that earlier outcome. `TestIntegrationReturnCorrelation` publishes 300 messages, every third unroutable, and checks each outcome lands on the right message. This exactness is why there is **one confirm in flight** (§13).
+
+### `classify`: observation → outcome
+
+`classify` is a pure function over an `observation`, so `TestClassify` covers every branch without a broker. The order of the cases matters:
+
+| Observation | Outcome | Why |
 |---|---|---|
-| `rabbit` | `docker compose up -d` | Start the broker in the background. |
-| `rabbit-down` | `docker compose down` | Stop it. The volume survives; add `-v` to wipe it. |
-| `run` | `go run ./cmd/eventpulse` | Compile and run. |
-| `test` | `go test ./... -v` | There are no tests yet. |
-| `tidy` | `go mod tidy`, `go fmt`, `go vet` | Housekeeping plus static checks. |
+| send returned `amqp.ErrClosed` | `ErrNotReady` | Refused before writing anything. |
+| send returned a context error | `ErrNotSent` | Also before writing anything. |
+| send returned any other error | `ErrPublishUncertain` | I/O failed part-way through writing frames. |
+| `WaitContext` returned an error | `ErrPublishUncertain` | Sent; no confirmation before the deadline or cancellation. |
+| not acked **and** channel closed | `ErrPublishUncertain` | On channel close the library resolves pending confirms as not-acked, indistinguishable from a real nack. |
+| not acked, channel open | `ErrPublishNacked` | A real nack. |
+| acked, return present | `ErrPublishReturned` | Confirmed but routed nowhere. |
+| acked, no return | `nil` | Confirmed and routed. |
 
-`.PHONY` lists `clean` (which doesn't exist) but omits `rabbit-down` and `tidy`. It still works; `.PHONY` only matters if a file with the target's name exists.
-
-### `.gitignore` and `.env`
-
-`.env` is ignored because it may contain credentials. `main.go` reads three variables from it:
-
-```env
-RABBITMQ_URL=amqp://guest:guest@localhost:5672/   # user:password@host:port/vhost
-LOG_LEVEL=info                                     # only "debug" changes anything
-SERVER_PORT=8080                                   # only printed; no server exists yet
-```
-
----
-
-## 5. `cmd/eventpulse/main.go`: the conductor
-
-`main` builds every component in order, starts two background goroutines, and blocks until you press Ctrl+C.
-
-### Lines 1–15: imports
-
-The standard library provides `context`, `log/slog`, `os`, `os/signal`, `syscall` and `time`. Then come the three internal packages and `godotenv`.
-
-### Lines 18–21: load `.env`
-
-```go
-err := godotenv.Load()
-if err != nil {
-	slog.Warn("No .env file found, falling back to system environment variables")
-}
-```
-
-`godotenv.Load()` reads `.env` from the **current working directory** and calls `os.Setenv` for each line. It does **not** override variables that are already set in the shell. If the file is missing, that's fine: the variables might come from the real environment (as they would in Docker or Kubernetes). `slog.Warn` here uses the *default* logger because the custom one doesn't exist yet.
-
-### Lines 23–33: read config and build the logger
-
-```go
-rabbitURL := os.Getenv("RABBITMQ_URL")
-logLevelStr := os.Getenv("LOG_LEVEL")
-
-var programLevel = slog.LevelInfo
-if logLevelStr == "debug" {
-	programLevel = slog.LevelDebug
-}
-
-logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-	Level: programLevel,
-}))
-```
-
-- `os.Getenv` returns `""` if a variable is unset. Nothing checks for that.
-- Only the exact string `debug` enables debug logs. `DEBUG`, `warn` and typos silently mean `info`.
-- `NewTextHandler` prints `time=... level=INFO msg=... key=value`. Swapping in `NewJSONHandler` would give machine-readable logs.
-- This `logger` is passed into every component (dependency injection) rather than each package using a global.
-
-### Lines 36–41: connect
-
-```go
-conn, err := broker.NewConnection(rabbitURL, logger)
-if err != nil {
-	logger.Error("failed to connect", "error", err, "url", rabbitURL)
-	os.Exit(1)
-}
-defer conn.Close()
-```
-
-- `NewConnection` dials once and starts the reconnect watcher (see §6). If the *first* dial fails, the app exits; it doesn't retry at startup.
-- ⚠️ `"url", rabbitURL` logs the password.
-- `defer conn.Close()` runs when `main` returns normally. **`os.Exit` skips all deferred calls**, so every later `os.Exit(1)` leaves the connection unclosed. The OS closes the socket anyway, but RabbitMQ logs it as an unclean disconnect.
-
-### Lines 43–44: banner
-
-This logs `SERVER_PORT`, but nothing listens on it. It's a placeholder for a future HTTP server.
-
-### Lines 47–63: declare topology on a temporary channel
-
-```go
-ch, _ := conn.Channel()
-topo := broker.TopologyConfig{
-	Exchanges: []broker.ExchangeConfig{{Name: "events.topic", Kind: "topic", Durable: true}},
-	Queues:    []broker.QueueConfig{{Name: "test-queue", Durable: true, Args: nil}},
-	Bindings:  []broker.BindingConfig{{QueueName: "test-queue", ExchangeName: "events.topic", RoutingKey: "event.#"}},
-}
-if err := broker.SetupTopology(ch, topo, logger); err != nil { ...; os.Exit(1) }
-ch.Close()
-```
-
-- A throwaway channel is opened just to declare things, then closed.
-- ⚠️ The error is discarded with `_`. If `Channel()` fails, `ch` is `nil` and `SetupTopology` panics on the first `ch.ExchangeDeclare`.
-- The topology is described as *data* (a struct literal) and applied by a function. This is the "declarative topology" from the README. It makes Phase 0's "redeclare after reconnect" easy, because the same value can be applied again.
-- This runs **once**. If RabbitMQ restarts with a wiped volume, nothing redeclares the topology.
-
-### Lines 66–69: publisher and generator
-
-```go
-pub, _ := broker.NewPublisher(conn, logger)
-defer pub.Close()
-gen := simulation.NewGenerator(pub, "events.topic", event.AllTypes(), logger)
-```
-
-- `NewPublisher` opens a **second** channel, which the publisher keeps for its whole life (§8).
-- ⚠️ The error is discarded again. If it fails, `pub` is `nil`, and the generator's first `Publish` call panics with a nil-pointer dereference about 200 ms later.
-- Deferred calls run **last-in, first-out**, so at shutdown `pub.Close()` runs before `conn.Close()`. That's the correct order: close the channel, then its connection.
-
-### Lines 72–77: start the generator
-
-```go
-ctx, cancel := context.WithCancel(context.Background())
-go func() {
-	gen.Start(ctx, 5)
-}()
-```
-
-- `ctx` is the "stop" signal for the generator. Calling `cancel()` closes `ctx.Done()`.
-- `Start` blocks forever, so it runs in its own goroutine.
-- Its returned `error` (for example, a non-positive rate) is thrown away.
-- Rate `5` is hard-coded, which means one event every 200 ms.
-
-### Lines 80–86: stats printer
-
-```go
-go func() {
-	for {
-		time.Sleep(3 * time.Second)
-		pub, errs := gen.Stats()
-		logger.Info("stats", "published", pub, "errors", errs)
-	}
-}()
-```
-
-- Prints cumulative counters every 3 s.
-- It has no exit condition, so it ignores `ctx`. It only stops because the whole process exits.
-- `pub` here **shadows** the outer `pub` (the publisher) inside this closure. That's harmless but confusing; a name like `published` would be clearer.
-
-### Lines 89–93: wait for a signal, then stop
-
-```go
-quit := make(chan os.Signal, 1)
-signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-<-quit
-cancel()
-logger.Info("shutting down...")
-```
-
-- `SIGINT` comes from Ctrl+C; `SIGTERM` is what Docker and Kubernetes send on stop.
-- The buffer of 1 matters: `signal.Notify` never blocks, so an unbuffered channel could miss the signal.
-- `<-quit` blocks the main goroutine until a signal arrives.
-- `cancel()` tells the generator to stop, but `main` **doesn't wait** for it. `main` returns right away, the defers run, and the process exits. See Trace 3.
-
----
-
-## 6. `internal/broker/connection.go`: staying connected
-
-### The struct (lines 13–19)
-
-```go
-type Connection struct {
-	url    string
-	conn   *amqp.Connection // the *current* live connection; replaced on reconnect
-	mu     sync.RWMutex     // guards conn
-	logger *slog.Logger
-	closed chan struct{}    // closed exactly once, by Close(), to mean "stop everything"
-}
-```
-
-`chan struct{}` carries no data; `struct{}` takes zero bytes. It is used only for its *closing* behaviour, which acts as a broadcast.
-
-### `NewConnection` (lines 21–35)
-
-1. Build the struct and allocate the `closed` channel.
-2. `c.connect()` makes the first dial. On failure, it returns a wrapped error.
-3. `go c.handleReconnect()` starts the watcher goroutine. It lives until `Close()` is called.
-
-(Go style prefers lower-case error strings such as `"initial connection failed"`, because they often get wrapped mid-sentence. `go vet` and linters will mention this.)
-
-### `connect` (lines 37–49)
-
-```go
-conn, err := amqp.Dial(c.url)       // TCP connect + AMQP handshake + auth
-...
-c.mu.Lock(); c.conn = conn; c.mu.Unlock()
-c.logger.Info("Connected to RabbitMQ", "url", c.url)   // ⚠️ logs credentials
-```
-
-- `amqp.Dial` uses library defaults: a 10 s heartbeat, a 30 s dial timeout, and no connection name. Phase 0 Step 1 switches to `amqp.DialConfig` to make these explicit.
-- The dial happens *outside* the lock, so slow network I/O never blocks readers. Only the pointer swap is locked. That's good practice.
-
-### `handleReconnect` (lines 51–74): the watcher loop
-
-```go
-for {
-	c.mu.RLock(); conn := c.conn; c.mu.RUnlock()   // snapshot the current connection
-	if conn == nil { return }
-
-	notifyClose := conn.NotifyClose(make(chan *amqp.Error, 1))
-
-	select {
-	case <-c.closed:          // app is shutting down
-		return
-	case err := <-notifyClose: // this connection died
-		if err != nil { c.logger.Error("Connection lost", "error", err) }
-	}
-
-	c.reconnectWithBackoff()   // blocks until reconnected or shut down
-}
-```
-
-How `NotifyClose` works in `amqp091-go`: you hand it a Go channel. When the connection shuts down, the library sends one `*amqp.Error` (if the shutdown was abnormal) and then **closes** the channel. A graceful `conn.Close()` sends nothing and just closes it, so `err` is `nil`. That's why the code checks `if err != nil`. If the connection is *already* closed when you register, the library closes your channel immediately.
-
-Each loop iteration registers a fresh listener on whatever connection is current, so after a successful reconnect the next iteration watches the *new* connection.
-
-### `reconnectWithBackoff` (lines 76–116)
+### `errors.go`: the outcome tree
 
 ```text
-backoff: 1s → 2s → 4s → 8s → 16s → 30s → 30s → …
+ErrInvalidMessage        not sent; fix the input
+ErrNotSent               not sent; safe to retry later with the same ID
+  └─ ErrNotReady         no ready session
+       └─ ErrBlocked     broker is refusing publishes (resource alarm)
+ErrPublishNacked         broker rejected it
+ErrPublishReturned       confirmed but unroutable
+ErrPublishUncertain      sent, but the answer was lost
 ```
 
-- Lines 81–85: a non-blocking check (`select` with `default`) for "are we shutting down?".
-- Line 92: tries to dial.
-- Lines 99–104: on failure, it waits for `backOff` **or** for shutdown, whichever comes first. This is what makes the wait interruptible.
-- Lines 106–109: doubles the delay, capped at 30 s.
-- Line 114: on success, it returns, and `handleReconnect` loops to watch the new connection.
+The nesting is built with `%w`, so `errors.Is(err, ErrNotSent)` is true for all three not-sent kinds. Every `Publish` failure is a `*PublishError` whose `Err` wraps exactly one outcome plus the cause, if any (`errors.Is(err, context.DeadlineExceeded)` works too).
 
-What's missing (Phase 0 Step 3):
-- **No jitter.** If 100 instances lose RabbitMQ at once, they all retry at the same instants.
-- **It isn't driven by `context.Context`**, so it can't be tested with fake time.
-- **Recovery stops at the TCP connection.** Channels, confirm mode and topology aren't rebuilt (see Trace 2).
-
-### `Channel` (lines 119–133)
-
-This takes a read lock and refuses if there's no live connection. Otherwise it returns a **new** `*amqp.Channel` from the *current* connection. The caller owns that channel and must close it. The crucial point: the caller keeps a pointer to a channel bound to *this* connection, forever.
-
-### `Close` (lines 135–146)
-
-```go
-close(c.closed)            // 1. tell the watcher goroutine to stop
-c.mu.Lock(); defer c.mu.Unlock()
-if c.conn != nil && !c.conn.IsClosed() {
-	return c.conn.Close()  // 2. graceful AMQP close (also closes all its channels)
-}
-```
-
-- ⚠️ Calling `Close` twice panics with "close of closed channel". `sync.Once` is the usual fix.
-- It doesn't wait for the watcher goroutine to actually exit. Phase 0 adds a `sync.WaitGroup` for that.
-
----
-
-## 7. `internal/broker/topology.go`: declaring the plumbing
-
-### Config types (lines 13–35)
-
-These are plain data structs: `TopologyConfig` holds slices of `ExchangeConfig`, `QueueConfig` and `BindingConfig`. Keeping them as data rather than hard-coded calls means the same value can be applied, reapplied after reconnect, validated, or torn down in tests.
-
-### `SetupTopology` (lines 37–96)
-
-The order matters: **exchanges → queues → bindings**, because a binding refers to both.
-
-**`ExchangeDeclare(name, kind, durable, autoDelete=false, internal=false, noWait=false, args=nil)`**
-- `autoDelete=false`: keep the exchange even when no queues are bound.
-- `internal=false`: publishers may send to it directly.
-- `noWait=false`: wait for the broker's `declare-ok`, so errors surface here and not later.
-
-**`QueueDeclare(name, durable, autoDelete=false, exclusive=false, noWait=false, args)`**
-- `exclusive=false`: other connections may use the queue. An exclusive queue is deleted when its connection closes.
-- `args` is an `amqp.Table` for options like `x-queue-type: quorum` or `x-dead-letter-exchange`. It's `nil` here, which gives a *classic* queue.
-- The first return value (queue state: message count and consumer count) is ignored.
-
-**`QueueBind(queue, routingKey, exchange, noWait=false, args=nil)`**
-- Note the argument order: queue, *key*, exchange. It's easy to get wrong.
-
-Declarations are **idempotent**: declaring something that already exists with *identical* properties is a no-op. If the properties differ (say, an existing non-durable `test-queue`), the broker raises `PRECONDITION_FAILED` (406) **and closes the channel**. This is why topology errors are fatal and why channels must be treated as disposable.
-
-### `TeardownTopology` (lines 98–114)
-
-This deletes queues, then exchanges. The `false, false, false` flags mean "delete even if it is in use, even if it is non-empty". Errors only log a warning, and the function always returns `nil`. Nothing calls it yet; it's intended for tests and cleanup.
-
----
-
-## 8. `internal/broker/publisher.go`: sending with confirmation
-
-### Struct and constructor (lines 15–39)
-
-```go
-type Publisher struct {
-	conn   *Connection    // stored but never used after construction
-	ch     *amqp.Channel  // ⚠️ captured once; never replaced
-	logger *slog.Logger
-	mu     sync.Mutex
-}
-```
-
-`NewPublisher` opens a channel and calls `ch.Confirm(false)`:
-- This switches the channel into **confirm mode**. From now on the broker acks or nacks every publish on this channel, with a per-channel sequence number (delivery tag 1, 2, 3, …).
-- `false` is `noWait=false`, so it waits for the broker to agree.
-- If that fails, it closes the channel to avoid leaking it. That's good hygiene.
-
-### `Publish` (lines 41–68)
-
-```go
-body, err := json.Marshal(payload)          // 1. serialize OUTSIDE the lock
-p.mu.Lock(); defer p.mu.Unlock()            // 2. one publish at a time
-
-msg := amqp.Publishing{
-	MessageId:    xid.New().String(),       // 3. new ID per call
-	Timestamp:    time.Now(),
-	ContentType:  "application/json",
-	DeliveryMode: amqp.Persistent,          // 4. write to disk in a durable queue
-	Body:         body,
-}
-
-dc, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, exchange, routingKey,
-	false /*mandatory*/, false /*immediate*/, msg)   // 5. send
-if err != nil { return ... }
-
-if !dc.Wait() { return fmt.Errorf("publish not confirmed by broker") }  // 6. block for ack/nack
-return nil
-```
-
-Step by step:
-
-1. **Marshal first.** Bad payloads fail fast without taking the lock.
-2. **Why the mutex?** An `amqp.Channel` is not designed for concurrent publishing, and confirm sequence numbers must match publish order. Holding the lock through `Wait()` also means only **one message is in flight at a time**. That's simple and correct, but throughput is capped at about 1 / round-trip time. At 5 events/s that's fine. Phase 0 explicitly defers batching.
-3. **`MessageId` is generated here, not by the caller.** A retry would therefore get a *different* ID, and a consumer couldn't de-duplicate. It's also a different ID from `TrackingEvent.ID` in the body. Phase 0 Step 4 has the caller supply a stable ID.
-4. **Persistent.** Combined with a durable queue, the message survives a broker restart once confirmed.
-5. **What `ctx` actually does.** In `amqp091-go` v1.11, `PublishWithDeferredConfirmWithContext` checks `ctx` **only once, before sending**. If `ctx` is already cancelled, it returns `ctx.Err()`; otherwise the context is ignored. `mandatory=false` means unroutable messages are dropped silently. `immediate` is unsupported by RabbitMQ and must be `false`.
-6. **`Wait()` has no timeout.** It blocks until the broker acks or nacks, or until the channel closes. On close, the library resolves every pending confirmation with `ack=false`, so `Wait()` returns `false`. If the broker never answers and the channel stays open, `Wait()` blocks forever while holding the mutex. The library has `WaitContext(ctx)` for this; Phase 0 Step 4 uses it.
-
-**What "confirmed" does and doesn't mean here:**
-
-| Situation | Broker reply | `Publish` returns |
+| Outcome | What is known | What the caller should do |
 |---|---|---|
-| Routed to `test-queue`, persisted | ack | `nil` ✅ |
-| Routing key matched no binding | **ack** (dropped, `mandatory=false`) | `nil` ⚠️ silent loss |
-| Broker couldn't accept (rare internal error) | nack | `"not confirmed"` |
-| Channel/connection died before the reply | — | `"not confirmed"`. **Actual outcome unknown.** The broker may have stored it. |
-| Channel already closed when called | — | `amqp.ErrClosed` |
+| `nil` | Confirmed and routed to at least one queue. | Continue. Not proof a consumer processed it. |
+| `ErrInvalidMessage` | Never sent. | Fix or reject the input; don't retry it unchanged. |
+| `ErrNotSent` (incl. `ErrNotReady`, `ErrBlocked`) | Never sent. | Retry later **with the same ID**; `Ready()`/`WaitReady` say when. The planned HTTP API maps this to `503`. |
+| `ErrPublishNacked` | The broker refused responsibility. | Retry by policy; alert if repeated. |
+| `ErrPublishReturned` | Accepted, but no binding matched. | A topology defect: fix the bindings. Retrying won't help. |
+| `ErrPublishUncertain` | Sent; the broker may or may not have it. | Retry **only with the same ID**, and expect a possible duplicate. |
 
-The "unknown" row is the key insight behind Phase 0's "uncertain" outcome.
-
-### `Close` (lines 70–77)
-
-This closes the channel under the lock. Because `Publish` holds the same lock while it waits for a confirm, `Close` waits for any in-flight publish to finish first.
+`ErrClosed` is not a publish outcome: only `WaitReady` returns it. A `Publish` after `Run` has ended gets `ErrNotReady`. The README's [Publish guarantees](../README.md#publish-guarantees) is the user-facing version of this table.
 
 ---
 
-## 9. `internal/event/events.go`: the message shape
+## 9. `topology.go`: declaring the plumbing
 
-```go
-type EventType string                      // a named string type; gives type safety
+`TopologyConfig` holds `ExchangeConfig`, `QueueConfig` and `BindingConfig` slices with every property spelled out, so nothing depends on a default. As a value, it can be validated at startup, declared on every session, and torn down in tests. `EventPulseTopology()` is the app's single definition: durable topic exchange `events.topic` (`EventsExchange`), durable classic queue `test-queue`, binding `event.#`.
 
-const (
-	PageView EventType = "event.pageview"  // value == routing key
-	Click    EventType = "event.click"
-	Signup   EventType = "event.signup"
-	Purchase EventType = "event.purchase"
-)
+**`Validate`** reports every problem at once, without contacting RabbitMQ:
 
-func AllTypes() []EventType { ... }        // returns a fresh slice each call,
-                                           // so callers can't mutate a shared one
-type TrackingEvent struct {
-	ID        string         `json:"id"`
-	Type      EventType      `json:"type"`
-	UserID    string         `json:"user_id"`
-	SessionID string         `json:"session_id"`
-	Page      string         `json:"page"`
-	Metadata  map[string]any `json:"metadata,omitempty"` // omitted if nil/empty
-	Timestamp time.Time      `json:"timestamp"`          // RFC 3339 in JSON
-}
-```
+- names are non-empty (a server-generated name changes on each declaration, so it can't be redeclared on reconnect), at most 255 bytes, and not `amq.`-prefixed;
+- no duplicate exchanges, queues, or argument-free bindings; known exchange kinds only;
+- queues are durable or exclusive (RabbitMQ 4 rejects transient shared queues); `x-queue-type` is classic, quorum or stream, and quorum/stream queues are durable, non-exclusive, non-auto-delete;
+- bindings refer to an exchange and queue declared in the same topology.
 
-The event type doubles as the routing key. That's convenient, because `string(eventType)` is all the generator needs. The trade-off is that renaming a type changes routing.
+It runs in `NewClient` and again in `SetupTopology`.
 
-A message body looks like this:
+**`SetupTopology`** declares exchanges, then queues, then bindings (a binding refers to both), each waiting for the broker's answer. Declarations are **idempotent**: identical properties are a no-op, which is what makes "declare on every session" safe. Different properties fail with `PRECONDITION_FAILED` and close the channel; `declareError` adds a hint (delete it, `make rabbit-reset` in development, or use a new name) while still wrapping the `*amqp.Error`. Because declaration happens inside `openSession`, a conflict fails the whole session: the client never becomes ready with half a topology, and it backs off and retries.
 
-```json
-{"id":"d4p2...","type":"event.click","user_id":"user-412","session_id":"sess-7",
- "page":"/cart","metadata":{"element":"button","x":1033,"y":288},
- "timestamp":"2026-11-09T14:03:12.481+06:00"}
-```
+**`TeardownTopology`** deletes queues then exchanges, attempts every deletion, and returns all failures. It's for tests only: durable topology is shared and must not vanish because one process exits.
 
 ---
 
-## 10. `internal/simulation/generator.go`: fake traffic
+## 10. `internal/event` and `internal/simulation`
 
-### Struct (lines 16–24)
+### `event/events.go`
 
-This holds its dependencies plus two `atomic.Int64` counters. They're atomic because the generator goroutine writes them while the stats goroutine in `main` reads them.
+`EventType` is a string whose value is also the routing key (`event.pageview`, `event.click`, `event.signup`, `event.purchase`). `TrackingEvent` is the JSON body; `metadata` is omitted when empty. `Schema = "eventpulse.tracking-event.v1"` travels in the `schema` header so future consumers can reject versions they don't know; bump it on any incompatible change.
 
-### `Start` (lines 35–59)
+### `simulation/generator.go`
 
-```go
-if rate <= 0 { return error }               // guards divide-by-zero
-interval := time.Second / time.Duration(rate)  // 5 → 200ms
-ticker := time.NewTicker(interval)
-defer ticker.Stop()                         // release ticker resources on exit
+**`Config`** has the dependencies (`Publisher`, `Exchange`, `EventTypes`, `Rate`, `Logger`) plus three optional hooks: `Rand`, `NewID`, `Now`. Fix all three and the generator produces identical events every run (`TestGeneratedEventsAreDeterministic`). `NewGenerator` validates (reporting every problem), fills defaults (a randomly seeded PCG, `xid`, `time.Now`), and copies `EventTypes`. **`Publisher`** is a one-method interface that `*broker.Client` and the tests' fake both satisfy.
 
-for {
-	select {
-	case <-ctx.Done():  // cancelled → log totals, return
-		...
-	case <-ticker.C:    // tick → publish one event, bump a counter
-		...
-	}
-}
-```
+**`Start(ctx)`** publishes one event per tick of `time.Second / Rate`:
 
-- **The ticker drops ticks when you're slow.** `ticker.C` has a buffer of 1. If a publish takes 500 ms, the missed ticks aren't queued up, so the effective rate quietly falls below the target. That's usually what you want: no thundering catch-up.
-- `rate > 1e9` would make `interval` zero and `NewTicker` would panic. Phase 0 Step 7 validates this.
-- The loop is single-threaded, so publishes never overlap from here.
+- **Ticks are dropped, not queued.** A slow publish lowers the rate instead of building a backlog.
+- **The in-flight publish isn't cancelled.** `publishOne` gets `context.WithoutCancel(ctx)` (`generator.go:104`). Cancelling it mid-confirm would turn a probably-successful publish into an uncertain one; instead it finishes within `PUBLISH_TIMEOUT` and the loop sees the cancellation next.
+- On cancellation it logs `generator stopped` with totals and returns `nil`.
 
-### `publishOne` (lines 61–75)
+**`publishOne`** publishes the event with `ID` = the event's own ID, routing key and `Type` = the event type, and `Schema` = `event.Schema`, then counts the outcome. Failures are logged only at debug level, since during an outage there is one per tick.
 
-It picks a random event type, builds a `TrackingEvent` with random user (0–999), session (0–99), page and metadata, and calls `Publish` with routing key `string(eventType)`.
+**It never retries.** A failed event is counted and dropped: retrying uncertain publishes before any consumer deduplicates would only hide duplicates, and the counters make every loss visible.
 
-`math/rand` top-level functions are safe for concurrent use and, since Go 1.20, are seeded randomly at startup, so every run differs.
+### `simulation/stats.go`
 
-### `Stats`, `randomPage`, `randomMetadata` (lines 77–112)
-
-`Stats` is an atomic read of both counters. `randomMetadata` gives each event type a plausible payload: purchases get `amount`/`currency`/`items`, clicks get `element`/`x`/`y`, sign-ups get `method`, and page views get `nil`, which `omitempty` drops from the JSON.
+`Outcome` has one value per result: `Published`, `NotSent`, `Uncertain`, `Nacked`, `Returned`, `Invalid`, and `Unexpected` (an error outside the documented tree, meaning a bug). The package's `classify(err)` maps errors to outcomes with `errors.Is`. `Stats` is an array of counts with `Failed()`, `Sub()` (per-interval deltas) and `LogAttrs()`. The generator keeps one `atomic.Int64` per outcome because `reportStats` reads them concurrently.
 
 ---
 
-## 11. Trace 1: the life of a single event
+## 11. Runtime traces
+
+Run these yourself: `make rabbit`, `RABBITMQ_URL=amqp://guest:guest@localhost:5672/` in `.env`, then `LOG_LEVEL=debug make run` to see state transitions too.
+
+### Trace A: startup, up to the first ready session
 
 ```text
-t=0ms    ticker fires                               generator.go:50
-         publishOne builds TrackingEvent{ID: "a1"}  generator.go:64
-         Publish(ctx, "events.topic", "event.click", evt)
-           json.Marshal → []byte                    publisher.go:42
-           lock mu                                  publisher.go:47
-           MessageId = "b2" (≠ "a1")                publisher.go:51
-           basic.publish frame → TCP → RabbitMQ     publisher.go:58
-                 RabbitMQ: exchange events.topic, key "event.click"
-                 binding "event.#" matches → enqueue in test-queue
-                 queue is durable + msg persistent → fsync to disk
-                 send basic.ack(delivery-tag=N)
-           dc.Wait() returns true                   publisher.go:63
-           unlock mu
-         published.Add(1)                           generator.go:55
-t≈1-3ms  done; next tick at 200ms
+main        godotenv.Load; signal.NotifyContext                       main.go:29-38
+run         config.Load (all errors at once → exit 1); logger
+            broker.NewClient: validate config + topology
+            go client.Run(brokerCtx)                                   main.go:83
+            client.WaitReady(startCtx)   — blocks, up to STARTUP_TIMEOUT
+  ── broker goroutine ──
+Run         runSession: gen = 0 + 1 = 1; state → connecting
+openSession DialConfig (heartbeat, name "eventpulse", Recovery: nil)
+            state → initializing
+            NotifyClose(conn); Channel(); NotifyClose(ch); Confirm(false)
+            NotifyReturn; NotifyBlocked + listener goroutine
+            SetupTopology: events.topic, test-queue, binding event.#
+install     current = s, generation = 1, state → ready, close(readyCh)
+            "broker session ready" generation=1
+  ── main goroutine ──
+run         WaitReady returns nil; "EventPulse started; press Ctrl+C to stop"
+            NewGenerator; workers.Go(generator); workers.Go(reportStats)
+            <-appCtx.Done()
 ```
 
-To watch this happen, run `make rabbit && make run`, open <http://localhost:15672> → **Queues** → `test-queue`. The "Ready" count climbs by about 5 per second. Use **Get messages** to see the JSON.
+If RabbitMQ isn't up, the dial fails, `reconnect_attempt` warnings appear with growing delays, and `WaitReady` keeps waiting. Start the broker within `STARTUP_TIMEOUT` and you get generation 1. Otherwise `run` returns `broker not ready within STARTUP_TIMEOUT`, after `shutdown` has stopped the client cleanly, and the process exits 1.
 
----
-
-## 12. Trace 2: RabbitMQ restarts
-
-This is the most important trace, because it explains why Phase 0 exists. Try it yourself: run the app, then `docker restart eventpulse-rabbit`.
+### Trace B: one publish, end to end
 
 ```text
-1. Broker goes down. TCP connection A breaks.
-   amqp091 closes connection A AND every channel on it,
-   including the publisher's channel A.
-   Any Wait() in progress returns false → "publish not confirmed".
-
-2. handleReconnect gets the error from notifyClose     connection.go:66
-   logs "Connection lost"; reconnectWithBackoff starts.
-
-3. Dial fails (broker still booting) → wait 1s, 2s, 4s…   connection.go:92-109
-   Meanwhile, every 200ms the generator calls Publish on channel A
-   → amqp.ErrClosed ("channel/connection is not open") → errors++.
-
-4. Broker is back. Dial succeeds → c.conn = connection B.   connection.go:44
-   Logs "reconnected successfully". Looks healthy!
-
-5. BUT Publisher.ch still points to channel A (dead, bound to connection A).
-   Nothing ever calls conn.Channel() again.
-   → Every Publish keeps failing with ErrClosed. Forever.
-   The stats line shows published frozen and errors climbing by ~15 every 3s.
-
-6. Also: the topology is never redeclared. With the named volume this
-   doesn't matter (durable objects survive), but after
-   `docker compose down -v` the exchange would no longer exist.
+generator   tick; nextEvent → TrackingEvent{ID: "d4p2…", Type: event.click}
+            Publish(ctx, Message{ID: "d4p2…", RoutingKey: "event.click", …})
+Publish     validate; json.Marshal                       (else ErrInvalidMessage)
+            ctx = WithTimeout(ctx, 5s)
+            publishableSession: ready, not blocked       (else ErrNotReady / ErrBlocked)
+            take publishSlot                             (else ErrNotSent at deadline)
+            publishableSession again → s (generation 1); discardLateReturns
+            basic.publish mandatory=true, MessageId "d4p2…", persistent
+                RabbitMQ: events.topic, key event.click; event.# matches
+                → enqueue in test-queue, persist
+                (if unroutable: basic.return first)
+                basic.ack
+            WaitContext → acked; channel open; takeReturn → nil
+            classify → nil; release publishSlot
+generator   counts[Published]++
 ```
 
-The fix is the "recoverable session" idea in Phase 0 Step 2. Treat *connection + channel + confirm mode + listeners + topology* as one unit that's rebuilt together, and make publishers ask for the *current* session instead of keeping a channel.
+In the management UI, `test-queue`'s "Ready" count climbs about 5 per second; **Get messages** shows the JSON, the `message_id` and the `schema` header.
 
----
+To see a return, change the binding in `EventPulseTopology` to `event.purchase` and run `make rabbit-reset` (otherwise the old `event.#` binding still exists on the durable queue). Three event types in four now come back as `ErrPublishReturned` and show up as `returned=` in the stats, where the old code reported success.
 
-## 13. Trace 3: pressing Ctrl+C
+### Trace C: RabbitMQ restarts
+
+Run the app, then `docker restart eventpulse-rabbit`. The README's [Failure demo](../README.md#failure-demo) has real logs.
 
 ```text
-1. SIGINT → quit channel → <-quit unblocks             main.go:91
-2. cancel() closes ctx.Done()                           main.go:92
-3. "shutting down..." logged; main returns immediately  main.go:93-94
-   ── concurrently ──
-   generator may be mid-Publish, holding p.mu, inside Wait()
-4. Deferred calls, in LIFO order:
-   a. pub.Close()  → waits for p.mu → closes channel     publisher.go:71
-   b. conn.Close() → close(c.closed); conn.Close()      connection.go:136
-5. main has returned → the Go runtime exits the process.
-   Goroutines (generator, stats, watcher) are killed without finishing;
-   "generator stopped" usually never gets logged.
+1. RabbitMQ closes connection 1 (CONNECTION_FORCED); amqp091 sends the
+   error on s.connClosed and closes the channel too.
+2. waitForSessionEnd returns "connection closed: …"
+   invalidate(s) → current = nil, state → disconnected
+   "broker session ended" generation=1
+   s.close → the blocked-listener goroutine ends with the connection.
+   A publish in flight now ends ErrPublishUncertain; one not yet sent
+   ends ErrNotReady. At 5/s the channel is usually idle, so uncertain=0.
+3. Session was up < StableAfter (or not): failures counter decides the delay.
+   "reconnect_attempt" attempt=1 generation=2, sleep in [0, 500ms]
+4. runSession(gen 2): dial → connection refused (broker still booting)
+   → disconnected → attempt=2 in [0, 1s], attempt=3 in [0, 2s], … ≤ 30s
+   Meanwhile each tick: Publish → ErrNotReady at once, no network
+   → stats line turns WARN: published=0 not_sent=15
+5. Broker back: openSession(2) dials, opens a NEW channel, enables
+   confirms, registers NEW listeners, REDECLARES the topology.
+   install → "broker session ready" generation=2
+6. The next Publish snapshots generation 2. Publishing resumes without
+   restarting anything.
 ```
 
-Usually this is fine in practice. But "fine" relies on timing, not design. Phase 0 Step 6 replaces it with: stop the generator → wait for it, with a deadline → close the publisher → close the connection → wait for all goroutines.
+Redeclaring matters even though the app's exchange and queue are durable: after `make rabbit-reset`, or on a fresh broker, they wouldn't exist. The restart integration test uses a deliberately **transient** exchange, so a routed publish afterwards proves the topology was redeclared.
+
+### Trace D: a channel-level failure
+
+Publishing to an exchange that doesn't exist makes RabbitMQ close **only the channel**, with `404 NOT_FOUND`:
+
+```text
+1. Publish to "it.does-not-exist": the send succeeds (it's asynchronous).
+2. RabbitMQ closes the channel; amqp091 resolves the pending confirm as
+   not-acked and sends the error on s.chanClosed.
+3. Publish: acked=false, channel closed → ErrPublishUncertain.
+4. runSession: "channel closed: … 404 …" → invalidate → s.close closes
+   the still-healthy CONNECTION too.
+5. Backoff, then generation N+1 with a new connection and channel.
+```
+
+Step 4 is deliberate: rebuilding the whole session has fewer states than reopening just the channel, which the Phase 0 guide leaves as a later optimization. The generator can't trigger this because its exchange is declared by the topology; `TestIntegrationChannelFailureRebuildsSession` does. A `PRECONDITION_FAILED` during declaration also closes the channel, but then the session was never installed: `openSession` fails and the client backs off.
+
+### Trace E: the broker blocks publishing
+
+On a memory or disk alarm, RabbitMQ sends `connection.blocked` and stops reading from publishing connections:
+
+```text
+1. Listener goroutine: Blocking{Active: true} → s.blocked = true
+   WARN "broker blocked publishing" reason=…
+2. The state stays ready (the session is fine), but Ready() is false.
+3. Each new Publish → ErrBlocked at once (an ErrNotReady, an ErrNotSent)
+   → counted as not_sent.
+4. connection.unblocked → s.blocked = false; "broker unblocked publishing";
+   publishing resumes.
+```
+
+Without this, every publish would be written to a socket the broker isn't reading and would end uncertain after the full `PUBLISH_TIMEOUT`. A publish already in flight when the block arrives can still end that way. `TestPublishBlocked` covers the fast path. To try it live, lower the memory watermark inside the container (`rabbitmqctl set_vm_memory_high_watermark 0.0001`) and restore it afterwards.
+
+### Trace F: graceful shutdown
+
+```text
+1. SIGINT → signal ctx cancelled; stop() so a 2nd Ctrl+C kills  main.go:34-38
+2. appCtx (child of ctx) cancelled. Concurrently:
+   generator: an in-flight publish continues (WithoutCancel, ≤ PUBLISH_TIMEOUT),
+              then the loop sees ctx.Done → "generator stopped"
+   reportStats: returns
+   run: <-appCtx.Done() returns → deferred shutdown
+3. shutdown: "shutting down"; deadline = now + SHUTDOWN_TIMEOUT
+   wait for both workers
+4. stopBroker() → Run: waitForSessionEnd returns; state → closing
+   s.close(CloseTimeout); loop exits; wg.Wait()
+   state → closed; "broker client closed"; close(done); brokerDone ← nil
+5. "shutdown complete"; run returns nil → exit 0
+```
+
+In the old code `main` returned at once and the runtime killed goroutines mid-publish. Here each step waits for the previous one under one deadline. If the generator overruns, `shutdown` still stops the broker and returns a timeout error (exit 1); if the broker hangs, `CloseTimeout` bounds `s.close`. `TestIntegrationRunGracefulShutdown` checks the log order with `goleak`; `TestIntegrationShutdownWithHungBroker` freezes the network and checks `Run` still returns in time.
 
 ---
 
-## 14. Known issues, mapped to Phase 0
+## 12. How it is tested
 
-| # | Issue | Where | Phase 0 step |
+### Unit tests (`make test`, `make test-race`)
+
+No broker needed. Each piece is tested through its injection point:
+
+| File | What it covers |
+|---|---|
+| `config_test.go` | Defaults, overrides, every rejection, all errors reported together, and no error ever containing the password. |
+| `backoff_test.go` | Caps, overflow safety, jitter bounds with a pinned random function, `sleep` cancellation. |
+| `client_test.go` | Lifecycle invariants with hand-made `&session{generation: n}` values and no network: stale invalidation, visibility only in `Ready`, `WaitReady` wake-ups. `TestRunStopsPromptlyDuringBackoff` uses a closed port and a one-hour backoff. |
+| `publisher_test.go` | Validation, not-ready and blocked fast paths, the slot honouring deadlines (by filling `publishSlot` by hand), every `classify` branch, return draining. |
+| `topology_test.go` | `Validate` accepts and rejects the right topologies; `NewClient` refuses invalid ones. |
+| `generator_test.go` | A scripted fake publisher: deterministic events, event ID = message ID, every outcome counted, in-flight publish not cancelled. |
+| `main_test.go` | `run()` in-process: bad config, a broker that never becomes ready, Ctrl+C during startup, all checked with `goleak`. |
+
+### Integration tests (`make test-integration`)
+
+The integration files start with `//go:build integration`, so a plain `go test` doesn't compile them. The Makefile adds `-tags integration` and sets `EVENTPULSE_TEST_RABBITMQ_URL` (without it the tests skip) and `EVENTPULSE_TEST_RABBITMQ_CONTAINER` (only the restart test needs it; set it empty to skip that test locally, while under `CI=true` a missing value fails the test instead). Broker tests use their own topology (`it.events` → `it.queue`, which expires on its own), never the app's `test-queue`.
+
+**The fault-injecting proxy** (`faultproxy_test.go`) is a small TCP proxy between the client and RabbitMQ; `proxiedURL` points the client's URL at it. It injects two failures that are hard to get from a real broker:
+
+- **`Sever()`** closes every open connection, like a dropped network or crashed broker. New connections are still accepted, so the client can recover.
+- **`Freeze()`** stops forwarding bytes *without closing anything*: a hung network, where the connection looks alive but never answers. Each forwarder takes a read lock on `gate` before every write while `Freeze` holds the write lock; `Thaw()` releases it.
+
+| Test | Scenario | What it proves |
+|---|---|---|
+| `TestIntegrationConnectionDropRecovers` | `Sever` | A new generation becomes ready; publishing resumes. |
+| `TestIntegrationHungBrokerPublishIsUncertain` | `Freeze` during a publish | Ends at its deadline as uncertain, never not-sent, never hangs. |
+| `TestIntegrationCancelWhileAwaitingConfirm` | `Freeze`, then cancel | Uncertain, wrapping `context.Canceled`, promptly. |
+| `TestIntegrationShutdownWithHungBroker` | `Freeze`, then stop `Run` | `Run` returns within the close timeout. |
+| `TestIntegrationBrokerRestartRecovers` | `docker stop` / `start` | Fast `ErrNotSent` during the outage; a higher generation with the topology redeclared afterwards. |
+| `TestIntegrationSessionCloseTwice` | Close the session twice | No panic; the client rebuilds. |
+
+`integration_test.go` adds message properties as they arrive in the queue, concurrent publishes, return correlation, the channel failure of Trace D, a topology conflict that must never become ready, and idempotent redeclaration with a helpful `PRECONDITION_FAILED`. `cmd/eventpulse/integration_test.go` runs the whole program and checks the shutdown order.
+
+**CI** (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests: `gofmt`, `go vet` with and without the integration tag, a `go mod tidy` check, `govulncheck`, unit tests under `-race`, and `make test-integration` against a `rabbitmq:4.4.2-management` service container, including the real restart test.
+
+---
+
+## 13. Current limitations and what comes next
+
+Phase 0 made the publisher honest; it didn't make EventPulse a pipeline. "Planned" below means listed in the [v1 roadmap](v1-roadmap.md), not built.
+
+| # | Limitation | Where | Why / what's next |
 |---|---|---|---|
-| 1 | AMQP URL (with password) logged | `connection.go:47`, `main.go:38` | 1 |
-| 2 | Missing/invalid env vars not validated; log-level typos ignored | `main.go:23-29` | 1 |
-| 3 | `amqp.Dial` defaults are implicit (heartbeat, connection name) | `connection.go:38` | 1 |
-| 4 | Errors from `conn.Channel()` / `NewPublisher` ignored → nil panics | `main.go:47`, `main.go:66` | 1–2 |
-| 5 | Publisher keeps a dead channel after reconnect | `publisher.go:17`, `:58` | 2 |
-| 6 | Topology declared once, never after reconnect | `main.go:47-63` | 2, 5 |
-| 7 | Backoff has no jitter and isn't context-driven | `connection.go:76-116` | 3 |
-| 8 | `Close()` twice panics; doesn't wait for the watcher goroutine | `connection.go:136` | 2, 6 |
-| 9 | `Wait()` has no deadline; `ctx` only checked before send | `publisher.go:58-63` | 4 |
-| 10 | `mandatory=false` → unroutable messages silently dropped but "confirmed" | `publisher.go:58` | 4 |
-| 11 | Message ID generated per call; differs from event ID | `publisher.go:51`, `generator.go:65` | 4, 7 |
-| 12 | Lost confirms are reported as plain failures, not "uncertain" | `publisher.go:63-64` | 4 |
-| 13 | `main` doesn't wait for goroutines; stats loop ignores `ctx`; generator error dropped | `main.go:73-93` | 6 |
-| 14 | Generator rate not validated against zero intervals | `generator.go:39` | 7 |
-| 15 | No tests | — | 7 (unit + integration) |
-| 16 | Cosmetic: deps marked `// indirect`; `.PHONY` list stale; capitalized error strings; `pub` shadowing | `go.mod`, `Makefile`, several | any |
+| 1 | **One confirm in flight**: about one publish per broker round trip. | `Publish` doc comment | Keeps return correlation exact (§8). An async confirm window is a v2 candidate, to be justified by the throughput measurement planned in Phase 5. |
+| 2 | **Dial and topology declaration can't be cancelled.** | `Run` doc comment | `amqp091-go` takes no context there. Bounded by `DialTimeout` and the heartbeat. |
+| 3 | **No buffering while disconnected**; events produced during an outage are counted `not_sent` and dropped. | `publishableSession`, generator | Deliberate ([Phase 0, decision 1](phase-0-reliability-foundation.md#1-do-not-buffer-indefinitely-while-disconnected)). An outbox is out of scope for v1, listed for v2. |
+| 4 | **The generator never retries.** | `Generator` doc comment | Needs deduplicating consumers first. It moves to `cmd/loadgen` and sends over HTTP in Phase 3. |
+| 5 | **No consumer, no storage**; nothing deduplicates by `MessageId` yet. | — | Phases 1 (consumer, DLQ) and 2 (PostgreSQL, idempotent writes). |
+| 6 | **Development topology**: a classic `test-queue`; returned messages are counted but not kept. | `EventPulseTopology` | Phase 1: quorum queues, an alternate exchange for unroutable messages, a dead-letter exchange. |
+| 7 | **Any failure rebuilds the whole session**, even a channel-only error. | `runSession` | Simpler to verify; reopening just the channel is a possible later optimization. |
+| 8 | **The session has one fixed role** (publisher channel). | `openSession` | The roadmap asks for a pluggable channel role so the Phase 1 consumer can reuse it; not built yet. |
+| 9 | **A late return is only noticed when the next publish starts.** | `discardLateReturns` | Logged then; never, if no further publish happens. |
+| 10 | **`WaitReady` ignores blocking** (documented in its comment): it returns once the state is `Ready`, even while `Ready()` is false. | `WaitReady` vs `Ready` | Harmless today (startup only); matters before building `/readyz` on it. |
+| 11 | **Observability is log lines only**: no metrics, no health endpoints. | `reportStats` | Phases 3 (`/healthz`, `/readyz`) and 4 (Prometheus, Grafana). |
+| 12 | **Single local broker, development credentials.** | `docker-compose.yml` | CI covers lint, `govulncheck` and both test suites; image builds and the end-to-end chaos test are Phase 5. TLS, users and clustering are in the Phase 0 guide's [production readiness](phase-0-reliability-foundation.md#what-it-takes-to-become-production-ready) list, not in v1. |
 
 ---
 
-## 15. Exercises to check your understanding
+## 14. Exercises to check your understanding
 
 Try answering each before checking the hint.
 
-1. **Why is the topology declared on a separate channel and then closed, rather than on the publisher's channel?**
-   *Hint:* What happens to a channel when a declaration fails with `PRECONDITION_FAILED`?
+1. **Why does `Publish` call `publishableSession()` both before and after taking the slot?**
+   *Hint:* What can happen while you wait? What would callers do during an outage without the first check?
 
-2. **Change the binding to `event.purchase` only, run the app, and watch the stats. Why does `errors` stay at 0 even though three-quarters of events go nowhere?**
-   *Hint:* §8, the `mandatory` row.
+2. **`errors.Is(err, ErrNotSent)` is true. Is a retry safe? What about `ErrPublishUncertain`?**
+   *Hint:* §8, and what "the same ID" buys you.
 
-3. **Run the app, then `docker restart eventpulse-rabbit`. Predict the log lines before you look.** Compare with Trace 2.
+3. **Run the app, then `docker restart eventpulse-rabbit`. Predict the log lines and generation numbers before you look.** Why does `uncertain` usually stay at 0?
 
-4. **If `Publish` returned the error "publish not confirmed by broker", is the event definitely *not* in the queue?**
-   *Hint:* No. Explain why, in one sentence.
+4. **Why does `invalidate` check `c.current != s` when its only caller always passes its own session?**
+   *Hint:* `TestStaleSessionCannotInvalidateCurrent`, and future code such as a consumer session.
 
-5. **Why does `Connection` use `RWMutex` but `Publisher` uses a plain `Mutex`?**
-   *Hint:* Who reads and who writes in each case?
+5. **What would Ctrl+C do to an in-flight publish if the generator didn't use `context.WithoutCancel`?** And what would go wrong if `run` gave the broker client `ctx` instead of `brokerCtx`?
+   *Hint:* `classify`'s `waitErr` row; Trace F.
 
-6. **Set the rate to 2000 and run it. Is the actual rate 2000/s? Why not?**
-   *Hint:* Lock held during `Wait()` plus ticker dropping ticks.
+6. **Change the binding to `event.purchase`, `make rabbit-reset`, and run. Which counter climbs, and what did the pre-Phase-0 code report?**
 
-7. **What would happen if `quit` were created with `make(chan os.Signal)` (unbuffered)?**
+7. **With default settings, what is the longest possible wait before reconnect attempt 8? Before the first attempt after a session that was up for an hour?**
+   *Hint:* `Backoff.Cap`, and when `Run` resets `failures`.
 
-8. **Write the first unit test:** call `Start(ctx, 0)` and assert it returns an error. Then call `randomMetadata(event.PageView)` and assert `nil`. Run `make test`.
+8. **Write a test:** using `testClient` and a hand-made session as in `TestPublishBlocked`, show that `WaitReady` returns `nil` while the session is blocked even though `Ready()` is `false`. Is that what you want (§13, item 10)?
 
-When you can answer all eight comfortably, you understand the codebase well enough to start [Phase 0 Step 1](phase-0-reliability-foundation.md#step-1-centralize-and-validate-configuration).
+When you can answer all eight comfortably, you're ready for [v1 Phase 1](v1-roadmap.md#phase-1-production-topology-and-consumer-115-weeks).

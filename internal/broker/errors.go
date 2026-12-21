@@ -38,7 +38,10 @@ type PublishError struct {
 	MessageID  string
 	Exchange   string
 	RoutingKey string
-	// Generation is the session the publish was attempted on; 0 if none.
+	// Generation is the session the publish was sent on. For failures
+	// before sending (ErrNotSent), it is the most recently installed
+	// session, which may no longer be current; 0 if none was ever ready.
+	// Validation failures (ErrInvalidMessage) report 0.
 	Generation uint64
 	Err        error
 }

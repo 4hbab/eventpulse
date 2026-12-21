@@ -126,12 +126,17 @@ func (c *Client) Publish(ctx context.Context, m Message) error {
 			o.channelClosed = s.ch.IsClosed()
 			// Routing is known exactly. RabbitMQ sends basic.return before
 			// basic.ack for an unroutable mandatory message, and amqp091-go
-			// (v1.14) handles both on the connection's single reader
-			// goroutine, in order: the return is in s.returns before the
-			// confirmation resolves. Only one publish is in flight, so any
-			// return present now belongs to this message. Guarded by
-			// TestIntegrationReturnCorrelation.
-			if o.acked && o.waitErr == nil {
+			// (verified for v1.14 through v1.17) handles both on the
+			// connection's single reader goroutine, in order: the return is
+			// in s.returns before the confirmation resolves. Only one
+			// publish is in flight, so any return present now belongs to
+			// this message. Guarded by TestIntegrationReturnCorrelation;
+			// re-check this when upgrading amqp091-go.
+			//
+			// Take it even when the message was nacked: classify gives the
+			// nack priority, and a return left in the buffer would later be
+			// misreported as belonging to an uncertain publish.
+			if o.waitErr == nil {
 				o.returned = s.takeReturn()
 			}
 		}

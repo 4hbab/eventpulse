@@ -158,9 +158,13 @@ func TestIntegrationShutdownWithHungBroker(t *testing.T) {
 // redeclared the topology and publishing resumes, without restarting the
 // client. it.events is a transient exchange, so it does not survive the
 // restart: a routed publish afterwards proves the topology was redeclared.
-func TestIntegrationZBrokerRestartRecovers(t *testing.T) {
+func TestIntegrationBrokerRestartRecovers(t *testing.T) {
 	container := os.Getenv("EVENTPULSE_TEST_RABBITMQ_CONTAINER")
 	if container == "" {
+		if os.Getenv("CI") == "true" {
+			// CI must prove restart recovery; a silent skip would hide it.
+			t.Fatal("EVENTPULSE_TEST_RABBITMQ_CONTAINER must be set in CI")
+		}
 		t.Skip("EVENTPULSE_TEST_RABBITMQ_CONTAINER not set")
 	}
 	docker := func(args ...string) {

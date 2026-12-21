@@ -321,7 +321,9 @@ For Phase 0, serializing publications on one publisher channel is acceptable. It
 
 Register a buffered `NotifyReturn` listener before readiness. A returned message is a serious invariant failure for EventPulse: the exchange exists but no declared queue matched the routing key.
 
-There is an important client-specific caveat: the pinned `amqp091-go` v1.11 library does not promise application-observable ordering between `basic.return` and `basic.ack` notifications delivered on separate Go channels. Therefore:
+There is an important client-specific caveat: the `amqp091-go` v1.11 library this guide was written against does not promise application-observable ordering between `basic.return` and `basic.ack` notifications delivered on separate Go channels. Therefore:
+
+> **As built:** EventPulse now uses `amqp091-go` v1.17. In v1.14 and later, the library handles `basic.return` and `basic.ack` in order on the connection's reader goroutine. With one publish in flight, `Publish` matches returns exactly; the comment in `publisher.go` explains why, and `TestIntegrationReturnCorrelation` guards it. The advice below still applies to any design with several publishes in flight.
 
 - Record returned messages by `MessageId`.
 - Emit an error log and metric from the return handler.
@@ -504,7 +506,7 @@ Completing Phase 0 makes the publisher foundation credible; it does not make the
 - Test node loss, network interruption, disk alarm, rolling upgrade, and recovery procedures.
 - Pin supported RabbitMQ and client versions and maintain an upgrade policy.
 
-The repository currently pins `amqp091-go` v1.11, whose documented design leaves reconnection and topology synchronization to the application. Newer client releases have added recovery capabilities. Before production, evaluate upgrading and choose exactly one recovery owner: either the library's supported recovery mechanism or EventPulse's custom session manager. Do not stack two independent recovery loops.
+The repository now pins `amqp091-go` v1.17. That version offers opt-in automatic recovery (`amqp.Config.Recovery`), and EventPulse leaves it off because its custom session manager is the recovery owner. Keep exactly one recovery owner: either the library's supported recovery mechanism or EventPulse's session manager. Do not stack two independent recovery loops.
 
 ### Security
 
@@ -566,14 +568,14 @@ Do not mix the consumer or database into these commits. A reviewer should be abl
 
 ## Definition of done
 
-Phase 0 is complete. Each item names the code or test that demonstrates it. One known gap: the guide asks for the integration suite to run in CI with a pinned RabbitMQ image. The image is pinned (`rabbitmq:4.4.2-management`), and CI is part of [v1 Phase 5](v1-roadmap.md).
+Phase 0 is complete. Each item names the code or test that demonstrates it. GitHub Actions runs the unit, race, and integration suites on every push and pull request against the pinned `rabbitmq:4.4.2-management` image, including the real broker-restart test.
 
 Phase 0 is complete only when all of these are true:
 
 - [x] No initialization errors are ignored. — every setup step in `session.go` returns its error; `main.run` returns config, client, generator and startup errors
 - [x] Raw credential-bearing URLs never appear in logs. — `config.TestErrorsNeverContainPassword`, `TestBrokerAddressRedaction`
 - [x] Connection and channel failure both invalidate readiness. — `TestIntegrationConnectionDropRecovers`, `TestIntegrationChannelFailureRebuildsSession`
-- [x] Channel, confirm mode, listeners, and topology are rebuilt after reconnection. — `TestIntegrationZBrokerRestartRecovers` (a transient exchange must be redeclared)
+- [x] Channel, confirm mode, listeners, and topology are rebuilt after reconnection. — `TestIntegrationBrokerRestartRecovers` (a transient exchange must be redeclared)
 - [x] A partial session is never visible to publishers. — `TestSessionVisibleOnlyWhenReady`, `TestIntegrationTopologyFailureNeverReady`
 - [x] Backoff is capped, jittered, context-aware, and tested. — `backoff_test.go`, `TestRunStopsPromptlyDuringBackoff`
 - [x] Every publish has a stable ID and bounded deadline. — `TestPublishedMessageCarriesEventIdentity`, `TestPublishAppliesPublishTimeout`, `TestIntegrationHungBrokerPublishIsUncertain`
@@ -582,7 +584,7 @@ Phase 0 is complete only when all of these are true:
 - [x] Closing twice cannot panic. — `TestIntegrationSessionCloseTwice`, `TestRunOnlyOnce`
 - [x] Shutdown waits for owned goroutines within a deadline. — `TestIntegrationRunGracefulShutdown` (goleak), `TestIntegrationShutdownWithHungBroker`
 - [x] Unit tests pass under the race detector. — `make test-race`
-- [x] Integration tests prove recovery after a RabbitMQ restart. — `TestIntegrationZBrokerRestartRecovers`
+- [x] Integration tests prove recovery after a RabbitMQ restart. — `TestIntegrationBrokerRestartRecovers`
 - [x] The README states the actual guarantee without saying "exactly once" or implying high availability. — README, *Publish guarantees*
 - [x] A short failure demo and expected logs are documented. — README, *Failure demo*
 
@@ -611,5 +613,5 @@ That explanation is the real portfolio value. The code shows that EventPulse wor
 - [RabbitMQ production deployment guidelines](https://www.rabbitmq.com/docs/production-checklist)
 - [RabbitMQ monitoring guide](https://www.rabbitmq.com/docs/monitoring)
 - [RabbitMQ quorum queues](https://www.rabbitmq.com/docs/quorum-queues)
-- [`amqp091-go` v1.11 documentation](https://github.com/rabbitmq/amqp091-go/tree/v1.11.0)
+- [`amqp091-go` v1.17 documentation](https://github.com/rabbitmq/amqp091-go/tree/v1.17.0) (this guide was originally written against [v1.11](https://github.com/rabbitmq/amqp091-go/tree/v1.11.0))
 - [`amqp091-go` releases](https://github.com/rabbitmq/amqp091-go/releases)
