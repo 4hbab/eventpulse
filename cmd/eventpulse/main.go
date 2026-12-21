@@ -109,10 +109,19 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) (err
 	}
 	logger.Info("EventPulse started; press Ctrl+C to stop", "rate_per_sec", cfg.GeneratorRate)
 
-	gen := simulation.NewGenerator(client, broker.EventsExchange, event.AllTypes(), logger)
+	gen, err := simulation.NewGenerator(simulation.Config{
+		Publisher:  client,
+		Exchange:   broker.EventsExchange,
+		EventTypes: event.AllTypes(),
+		Rate:       cfg.GeneratorRate,
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
 
 	workers.Go(func() {
-		genErr := gen.Start(appCtx, cfg.GeneratorRate)
+		genErr := gen.Start(appCtx)
 		if appCtx.Err() == nil {
 			// The generator should only stop when asked to.
 			if genErr == nil {
@@ -165,16 +174,25 @@ func shutdown(
 	return nil
 }
 
+// reportStats logs publish outcomes for each interval: at info level when
+// everything succeeded, at warn level when anything failed.
 func reportStats(ctx context.Context, gen *simulation.Generator, logger *slog.Logger) {
 	ticker := time.NewTicker(statsInterval)
 	defer ticker.Stop()
+	var last simulation.Stats
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			published, failed := gen.Stats()
-			logger.Info("stats", "published", published, "errors", failed)
+			now := gen.Stats()
+			delta := now.Sub(last)
+			last = now
+			level := slog.LevelInfo
+			if delta.Failed() > 0 {
+				level = slog.LevelWarn
+			}
+			logger.Log(ctx, level, "publish stats (last interval)", delta.LogAttrs()...)
 		}
 	}
 }
