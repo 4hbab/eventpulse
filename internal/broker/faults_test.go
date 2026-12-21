@@ -161,6 +161,10 @@ func TestIntegrationShutdownWithHungBroker(t *testing.T) {
 func TestIntegrationZBrokerRestartRecovers(t *testing.T) {
 	container := os.Getenv("EVENTPULSE_TEST_RABBITMQ_CONTAINER")
 	if container == "" {
+		if os.Getenv("CI") == "true" {
+			// CI must prove restart recovery; a silent skip would hide it.
+			t.Fatal("EVENTPULSE_TEST_RABBITMQ_CONTAINER must be set in CI")
+		}
 		t.Skip("EVENTPULSE_TEST_RABBITMQ_CONTAINER not set")
 	}
 	docker := func(args ...string) {
