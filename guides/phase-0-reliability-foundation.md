@@ -566,7 +566,7 @@ Do not mix the consumer or database into these commits. A reviewer should be abl
 
 ## Definition of done
 
-Phase 0 is complete. Each item names the code or test that demonstrates it. One known gap: the guide asks for the integration suite to run in CI with a pinned RabbitMQ image. The image is pinned (`rabbitmq:4.4.2-management`), and CI is part of [v1 Phase 5](v1-roadmap.md).
+Phase 0 is complete. Each item names the code or test that demonstrates it. GitHub Actions runs the unit, race, and integration suites on every push and pull request against the pinned `rabbitmq:4.4.2-management` image, including the real broker-restart test.
 
 Phase 0 is complete only when all of these are true:
 

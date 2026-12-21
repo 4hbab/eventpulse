@@ -1,5 +1,7 @@
 # EventPulse
 
+[![CI](https://github.com/4hbab/eventpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/4hbab/eventpulse/actions/workflows/ci.yml)
+
 EventPulse is a Go-based service for publishing simulated tracking events through RabbitMQ. It currently provides the reliable publishing foundation of an event pipeline ([Phase 0](guides/phase-0-reliability-foundation.md), complete). Consumers, storage, and an HTTP API follow in the [v1 roadmap](guides/v1-roadmap.md).
 
 ## Features
@@ -28,7 +30,7 @@ Because an uncertain publish can be retried, a message can be delivered more tha
 
 ## Prerequisites
 
-- [Go](https://go.dev/doc/install) (version 1.25 or later)
+- [Go](https://go.dev/doc/install) 1.27 or later. With an older Go, the `toolchain` line in `go.mod` makes `go` download 1.27.5 automatically.
 - [Docker](https://docs.docker.com/get-docker/) and [Docker Compose](https://docs.docker.com/compose/install/) (for running RabbitMQ)
 
 ## Getting Started
@@ -144,3 +146,7 @@ The same scenarios are automated in `make test-integration`, along with others: 
 - `internal/broker`: RabbitMQ session lifecycle (`client.go`, `session.go`), backoff, publishing and outcomes, and topology validation.
 - `internal/simulation`: The event generator and its per-outcome statistics.
 - `guides`: Implementation and reliability guides.
+
+## License
+
+[MIT](LICENSE)
