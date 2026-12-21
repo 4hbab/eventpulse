@@ -35,9 +35,11 @@ func integrationURL(t *testing.T) string {
 	return url
 }
 
-func integrationClient(t *testing.T) *Client {
+// integrationClient starts a running client on the test topology. Options
+// can adjust the config before the client is created.
+func integrationClient(t *testing.T, opts ...func(*ClientConfig)) *Client {
 	t.Helper()
-	c, err := NewClient(ClientConfig{
+	cfg := ClientConfig{
 		URL:     integrationURL(t),
 		Address: "integration",
 		Name:    "eventpulse-integration-test",
@@ -49,7 +51,11 @@ func integrationClient(t *testing.T) *Client {
 			Queues:   []QueueConfig{{Name: itQueue, Durable: true, Args: amqp.Table{"x-expires": int32(60_000)}}},
 			Bindings: []BindingConfig{{QueueName: itQueue, ExchangeName: itExchange, RoutingKey: "event.#"}},
 		},
-	}, slog.New(slog.NewTextHandler(t.Output(), nil)))
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	c, err := NewClient(cfg, slog.New(slog.NewTextHandler(t.Output(), nil)))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
