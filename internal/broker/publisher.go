@@ -132,7 +132,11 @@ func (c *Client) Publish(ctx context.Context, m Message) error {
 			// publish is in flight, so any return present now belongs to
 			// this message. Guarded by TestIntegrationReturnCorrelation;
 			// re-check this when upgrading amqp091-go.
-			if o.acked && o.waitErr == nil {
+			//
+			// Take it even when the message was nacked: classify gives the
+			// nack priority, and a return left in the buffer would later be
+			// misreported as belonging to an uncertain publish.
+			if o.waitErr == nil {
 				o.returned = s.takeReturn()
 			}
 		}

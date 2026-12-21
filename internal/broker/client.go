@@ -206,7 +206,9 @@ func (c *Client) waitForSessionEnd(ctx context.Context, s *session) error {
 	}
 }
 
-// WaitReady blocks until a session is ready, ctx ends, or Run returns.
+// WaitReady blocks until a session is ready, ctx ends, or Run returns. It
+// does not wait for the broker to unblock publishing (a resource alarm):
+// use Ready to decide whether to send publishes now.
 func (c *Client) WaitReady(ctx context.Context) error {
 	for {
 		c.mu.RLock()
