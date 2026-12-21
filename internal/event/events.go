@@ -19,6 +19,11 @@ func AllTypes() []EventType {
 	}
 }
 
+// Schema names the TrackingEvent JSON schema and its version. It travels in
+// the AMQP "schema" header so consumers can reject versions they don't know.
+// Bump it on any incompatible change to TrackingEvent.
+const Schema = "eventpulse.tracking-event.v1"
+
 // core message payload sent to RabbitMQ
 // This will get serialized to JSON/Protobuf and published
 type TrackingEvent struct {

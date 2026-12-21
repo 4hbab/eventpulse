@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"sync"
@@ -26,6 +27,9 @@ type ClientConfig struct {
 	CloseTimeout time.Duration
 
 	Backoff Backoff
+	// PublishTimeout bounds each Publish, including waiting for the
+	// publisher channel and the confirmation. Defaults to 5s.
+	PublishTimeout time.Duration
 	// StableAfter is how long a session must stay up before the backoff
 	// starts over. Defaults to 30s.
 	StableAfter time.Duration
@@ -34,9 +38,10 @@ type ClientConfig struct {
 }
 
 const (
-	defaultDialTimeout  = 10 * time.Second
-	defaultCloseTimeout = 5 * time.Second
-	defaultStableAfter  = 30 * time.Second
+	defaultDialTimeout    = 10 * time.Second
+	defaultCloseTimeout   = 5 * time.Second
+	defaultStableAfter    = 30 * time.Second
+	defaultPublishTimeout = 5 * time.Second
 )
 
 // Client owns every connection-bound resource: the connection, the publisher
@@ -63,13 +68,21 @@ type Client struct {
 	wg      sync.WaitGroup
 }
 
-// NewClient creates a client. Nothing connects until Run is called.
-func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
+// NewClient validates cfg and creates a client. Nothing connects until Run
+// is called. Configuration that could never work, such as an invalid
+// topology, is rejected here instead of failing on every reconnect.
+func NewClient(cfg ClientConfig, logger *slog.Logger) (*Client, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = defaultDialTimeout
 	}
 	if cfg.CloseTimeout <= 0 {
 		cfg.CloseTimeout = defaultCloseTimeout
+	}
+	if cfg.PublishTimeout <= 0 {
+		cfg.PublishTimeout = defaultPublishTimeout
 	}
 	if cfg.StableAfter <= 0 {
 		cfg.StableAfter = defaultStableAfter
@@ -82,7 +95,25 @@ func NewClient(cfg ClientConfig, logger *slog.Logger) *Client {
 		readyCh:     make(chan struct{}),
 		publishSlot: make(chan struct{}, 1),
 		done:        make(chan struct{}),
+	}, nil
+}
+
+func (cfg ClientConfig) validate() error {
+	var errs []error
+	if cfg.URL == "" {
+		errs = append(errs, errors.New("URL is required"))
 	}
+	if cfg.Backoff.Base <= 0 || cfg.Backoff.Max < cfg.Backoff.Base {
+		// A zero base would reconnect in a tight loop.
+		errs = append(errs, fmt.Errorf("backoff needs 0 < Base <= Max, got Base=%s Max=%s", cfg.Backoff.Base, cfg.Backoff.Max))
+	}
+	if err := cfg.Topology.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("broker client config: %w", err)
+	}
+	return nil
 }
 
 // Run keeps a ready session available until ctx is cancelled, rebuilding the
@@ -98,8 +129,11 @@ func (c *Client) Run(ctx context.Context) error {
 		return errors.New("broker: Run called more than once")
 	}
 	defer close(c.done)
-	defer c.setState(StateClosed)
-	defer c.wg.Wait()
+	defer func() {
+		c.wg.Wait()
+		c.setState(StateClosed)
+		c.logger.Info("broker client closed", "state", StateClosed)
+	}()
 
 	failures := 0
 	for ctx.Err() == nil {
@@ -198,8 +232,12 @@ func (c *Client) State() State {
 	return c.state
 }
 
-// Ready reports whether new publishes should be sent to this client.
-func (c *Client) Ready() bool { return c.State() == StateReady }
+// Ready reports whether new publishes should be sent to this client: a
+// session is ready and the broker is not blocking publishes.
+func (c *Client) Ready() bool {
+	_, err := c.publishableSession()
+	return err == nil
+}
 
 // Generation returns the generation of the most recently installed session.
 func (c *Client) Generation() uint64 {

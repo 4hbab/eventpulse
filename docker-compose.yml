@@ -1,6 +1,6 @@
 services:
   rabbitmq:
-    image: rabbitmq:4-management
+    image: rabbitmq:4.4.2-management # pinned: tests and docs are verified against this version
     container_name: eventpulse-rabbit
     restart: unless-stopped
     ports:

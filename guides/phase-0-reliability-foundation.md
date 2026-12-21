@@ -566,23 +566,25 @@ Do not mix the consumer or database into these commits. A reviewer should be abl
 
 ## Definition of done
 
+Phase 0 is complete. Each item names the code or test that demonstrates it. One known gap: the guide asks for the integration suite to run in CI with a pinned RabbitMQ image. The image is pinned (`rabbitmq:4.4.2-management`), and CI is part of [v1 Phase 5](v1-roadmap.md).
+
 Phase 0 is complete only when all of these are true:
 
-- [ ] No initialization errors are ignored.
-- [ ] Raw credential-bearing URLs never appear in logs.
-- [ ] Connection and channel failure both invalidate readiness.
-- [ ] Channel, confirm mode, listeners, and topology are rebuilt after reconnection.
-- [ ] A partial session is never visible to publishers.
-- [ ] Backoff is capped, jittered, context-aware, and tested.
-- [ ] Every publish has a stable ID and bounded deadline.
-- [ ] Confirm, nack, return, not-ready, and uncertain outcomes are observable.
-- [ ] The generator and statistics loops stop on cancellation.
-- [ ] Closing twice cannot panic.
-- [ ] Shutdown waits for owned goroutines within a deadline.
-- [ ] Unit tests pass under the race detector.
-- [ ] Integration tests prove recovery after a RabbitMQ restart.
-- [ ] The README states the actual guarantee without saying "exactly once" or implying high availability.
-- [ ] A short failure demo and expected logs are documented.
+- [x] No initialization errors are ignored. — every setup step in `session.go` returns its error; `main.run` returns config, client, generator and startup errors
+- [x] Raw credential-bearing URLs never appear in logs. — `config.TestErrorsNeverContainPassword`, `TestBrokerAddressRedaction`
+- [x] Connection and channel failure both invalidate readiness. — `TestIntegrationConnectionDropRecovers`, `TestIntegrationChannelFailureRebuildsSession`
+- [x] Channel, confirm mode, listeners, and topology are rebuilt after reconnection. — `TestIntegrationZBrokerRestartRecovers` (a transient exchange must be redeclared)
+- [x] A partial session is never visible to publishers. — `TestSessionVisibleOnlyWhenReady`, `TestIntegrationTopologyFailureNeverReady`
+- [x] Backoff is capped, jittered, context-aware, and tested. — `backoff_test.go`, `TestRunStopsPromptlyDuringBackoff`
+- [x] Every publish has a stable ID and bounded deadline. — `TestPublishedMessageCarriesEventIdentity`, `TestPublishAppliesPublishTimeout`, `TestIntegrationHungBrokerPublishIsUncertain`
+- [x] Confirm, nack, return, not-ready, and uncertain outcomes are observable. — `TestClassify`, `TestStatsCountEveryOutcome`, `TestIntegrationReturnCorrelation`
+- [x] The generator and statistics loops stop on cancellation. — `TestStartStopsOnCancel`, goleak in `cmd/eventpulse` tests
+- [x] Closing twice cannot panic. — `TestIntegrationSessionCloseTwice`, `TestRunOnlyOnce`
+- [x] Shutdown waits for owned goroutines within a deadline. — `TestIntegrationRunGracefulShutdown` (goleak), `TestIntegrationShutdownWithHungBroker`
+- [x] Unit tests pass under the race detector. — `make test-race`
+- [x] Integration tests prove recovery after a RabbitMQ restart. — `TestIntegrationZBrokerRestartRecovers`
+- [x] The README states the actual guarantee without saying "exactly once" or implying high availability. — README, *Publish guarantees*
+- [x] A short failure demo and expected logs are documented. — README, *Failure demo*
 
 ## What you will have learned
 

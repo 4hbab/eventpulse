@@ -7,3 +7,5 @@ require (
 	github.com/rabbitmq/amqp091-go v1.14.0
 	github.com/rs/xid v1.6.0
 )
+
+require go.uber.org/goleak v1.3.0
