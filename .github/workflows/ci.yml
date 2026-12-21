@@ -62,13 +62,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 30
-    env:
-      EVENTPULSE_TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672/
-      # The broker-restart test stops and starts this container.
-      EVENTPULSE_TEST_RABBITMQ_CONTAINER: ${{ job.services.rabbitmq.id }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: make test-integration
+      - name: make test-integration
+        run: make test-integration
+        # Step-level env: the job context is not available in job-level env.
+        env:
+          EVENTPULSE_TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672/
+          # The broker-restart test stops and starts this container.
+          EVENTPULSE_TEST_RABBITMQ_CONTAINER: ${{ job.services.rabbitmq.id }}
